@@ -5,6 +5,7 @@ COINS_ADMIN_BUTTON = "🪙 امتیازات"
 COINS_STUDENT_BUTTON = "🪙 سکه‌های هادی"
 REMINDER_BUTTON = "🔔 یادآوری هوشمند"
 CONSULTATION_BUTTON = "🗓 مشاوره"
+DISCOUNTS_ADMIN_BUTTON = "🎁 مدیریت تخفیف‌ها"
 
 
 FEATURES = {
@@ -34,6 +35,7 @@ TEXT_FEATURES = {
     "📢 پیام همگانی": "broadcast",
     "👤 مدیریت دانش‌آموز": "students",
     "🎁 نام بخش تخفیف/رکوردها": "discounts",
+    DISCOUNTS_ADMIN_BUTTON: "discounts",
     COINS_ADMIN_BUTTON: "coins",
     COINS_STUDENT_BUTTON: "coins",
     REMINDER_BUTTON: "reminders",
@@ -64,6 +66,10 @@ def callback_features(data):
         "archived_students": ["students"],
         "student_profile": ["students"],
         "record": ["discounts"],
+        "discount_classes": ["discounts"],
+        "discount_class": ["discounts"],
+        "discount_roster": ["discounts"],
+        "discount_student": ["discounts"],
         "absence": ["absence"],
         "absence_list": ["absence"],
     }.get(action, [])

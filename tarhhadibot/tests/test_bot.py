@@ -19,13 +19,13 @@ from schoolbot.education_models import (
     AbsenceFollowup, FamilyMessage, GuardianAccount, GuardianLink, Homework, HomeworkSubmission, Mentor, MentorClass,
     MentorRegistration, SessionReport,
 )
-from schoolbot.features import COINS_ADMIN_BUTTON, COINS_STUDENT_BUTTON, CONSULTATION_BUTTON, REMINDER_BUTTON
+from schoolbot.features import COINS_ADMIN_BUTTON, COINS_STUDENT_BUTTON, CONSULTATION_BUTTON, DISCOUNTS_ADMIN_BUTTON, REMINDER_BUTTON
 from schoolbot.parent_meeting_models import MeetingSection, ParentMeeting, ParentMeetingClass
 from schoolbot.parent_meetings import local_time
 from schoolbot.reminders import PHOTO_LIMIT, SmartReminder
 from schoolbot.models import (
     AbsenceRequest, Attendance, Audit, Base, Classroom, CoinAward, CoinCategory, Conversation, Discount, Enrollment,
-    Inbox, Meeting, MeetingInvite, Outbox, Setting, Student, utcnow,
+    GlobalDiscount, Inbox, Meeting, MeetingInvite, Outbox, Setting, Student, utcnow,
 )
 from schoolbot.runtime import Runner
 from schoolbot.service import apply_import
@@ -1424,6 +1424,98 @@ class BotTests(unittest.TestCase):
         self.assertIn("دوره جدید", self.latest_text())
         with self.sessions() as session:
             self.assertEqual(session.scalar(select(func.count()).select_from(Discount)), 1)
+
+    def test_discount_class_roster_and_bad_manual_text(self):
+        owner = self.config.admin_id
+        self.message(DISCOUNTS_ADMIN_BUTTON, user=owner)
+        self.assertIn("تخفیف بر اساس کلاس", self.button_texts(self.last_payload_for(owner)))
+        self.callback("discount_classes:0")
+        self.callback(f"discount_class:{self.class_id}")
+        self.callback(f"discount_roster:{self.class_id}:0")
+        self.assertIn("دانش آموز | 0012345678", self.button_texts(self.last_payload_for(owner)))
+        self.callback(f"discount_student:{self.class_id}:{self.student_id}")
+        self.message("BAD\x00CODE", user=owner)
+        self.assertIn("کاراکتر کنترلی", self.latest_text())
+        self.message("۰۰۷", user=owner)
+        self.message("توضیح\x01نامعتبر", user=owner)
+        self.assertIn("کاراکتر کنترلی", self.latest_text())
+        self.message("دوره ۲۰", user=owner)
+        self.callback(f"confirm:{self.current_nonce()}")
+        self.callback(f"export:discounts:{self.class_id}")
+        with self.sessions() as session:
+            document = session.scalar(select(Outbox).where(Outbox.method == "sendDocument"))
+            content = base64.b64decode(document.payload["_file"]["content"])
+            row = excel.parse(content, "discounts", self.class_id)["rows"][0]
+            self.assertEqual((row["code"], row["description"]), ("۰۰۷", "دوره ۲۰"))
+            self.assertIsNone(session.scalar(select(Inbox).where(Inbox.status != "done")))
+
+    def test_global_discount_export_import_scope_and_privacy(self):
+        owner = self.config.admin_id
+        with self.sessions.begin() as session:
+            session.add_all([
+                Student(national_id="0000000001", full_name="بدون کلاس", phone="", bale_user_id=26, chat_id=26),
+                Student(national_id="0000000002", full_name="غیرفعال", phone="", active=False),
+            ])
+            apply_import(session, self.pending("discounts"))
+        self.login_student()
+        self.callback("export:discounts:all", user=25)
+        self.assertIn("دسترسی مجاز نیست", self.latest_text())
+        self.callback("export:discounts:all")
+        with self.sessions() as session:
+            docs = list(session.scalars(select(Outbox).where(Outbox.method == "sendDocument")))
+            self.assertEqual(len(docs), 1)
+            data = docs[0].payload["_file"]
+            self.assertTrue(data["name"].startswith("discounts-all-"))
+            book = load_workbook(BytesIO(base64.b64decode(data["content"])))
+        try:
+            sheet = book["داده‌ها"]
+            rows = {row[0].value: row for row in list(sheet.rows)[1:]}
+            self.assertEqual(set(rows), {"0012345678", "0000000001"})
+            self.assertIsNone(rows["0012345678"][2].value)
+            rows["0000000001"][2].value = "001-OFF"
+            buffer = BytesIO()
+            book.save(buffer)
+            self.api.content = buffer.getvalue()
+        finally:
+            book.close()
+        self.callback(f"upload:discounts:{self.class_id}")
+        self.message(user=owner, document={"file_id": "discounts"})
+        self.assertIn("عملیات انتخاب‌شده نیست", self.latest_text())
+        self.callback("upload:discounts:all")
+        self.message(user=owner, document={"file_id": "discounts"})
+        self.assertIn("سراسری", self.latest_text())
+        with self.sessions() as session:
+            self.assertIsNone(session.scalar(select(GlobalDiscount)))
+        nonce = self.current_nonce()
+        self.callback(f"confirm:{nonce}")
+        self.callback(f"confirm:{nonce}")
+        self.message("🎁 تخفیف‌های من", user=26)
+        self.assertIn("001-OFF", self.latest_text())
+        self.assertNotIn("OFF-20", self.latest_text())
+        self.message("🎁 تخفیف‌های من")
+        self.assertIn("OFF-20", self.latest_text())
+        self.assertNotIn("001-OFF", self.latest_text())
+        with self.sessions() as session:
+            self.assertEqual(len(list(session.scalars(select(GlobalDiscount)))), 1)
+
+    def test_discount_import_revalidates_and_reports_actual_row(self):
+        owner = self.config.admin_id
+        with self.sessions.begin() as session:
+            session.add(Student(national_id="0000000001", full_name="بدون کلاس", phone=""))
+        self.api.content = excel.workbook("discounts", [
+            ("0012345678", "دانش آموز", "OFF", ""),
+            ("9876543210", "بدون کد", "", ""),
+            ("0000000001", "بدون کلاس", "OFF", ""),
+        ])
+        self.callback("upload:discounts:all")
+        self.message(user=owner, document={"file_id": "discounts"})
+        nonce = self.current_nonce()
+        with self.sessions.begin() as session:
+            session.scalar(select(Student).where(Student.national_id == "0000000001")).active = False
+        self.callback(f"confirm:{nonce}")
+        self.assertIn("ردیف 4", self.latest_text())
+        with self.sessions() as session:
+            self.assertIsNone(session.scalar(select(GlobalDiscount)))
 
     def test_upload_requires_confirmation_and_is_single_use(self):
         self.api.content = excel.workbook("attendance", [("0012345678", "دانش آموز", "حاضر")], self.class_id,

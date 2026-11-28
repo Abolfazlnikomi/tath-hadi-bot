@@ -14,9 +14,11 @@ from .config import Config
 from .consultation_models import migrate_consultation_bookings
 from .consultations import valid_consultation_delivery
 from .education_access import valid_education_delivery
+from .features import enabled
 from .meetings import schedule_reminders, valid_delivery
 from .models import Base, Conversation, Inbox, LoginThrottle, Outbox, Setting, utcnow
 from .parent_meetings import parent_delivery_stage, schedule_parent_meetings
+from .preferences import is_admin
 from .reminders import valid_reminder_delivery
 
 
@@ -154,6 +156,9 @@ class Runner:
             key = message.dedupe_key or ""
             parent_stage = parent_delivery_stage(session, message, utcnow()) if key.startswith("pm:") else None
             if ((key.startswith("pm:") and parent_stage is None)
+                    or (key.startswith("discount_export:") and not (
+                        is_admin(session, int(key.split(":")[1]), self.config.admin_id)
+                        and enabled(session, "discounts") and enabled(session, "excel")))
                     or (key.startswith("meeting:") and not valid_delivery(session, message, utcnow()))
                     or (key.startswith("coins:") and not valid_coin_delivery(session, message))
                     or (key.startswith("sr:") and not valid_reminder_delivery(session, message, utcnow(), self.config.admin_id))

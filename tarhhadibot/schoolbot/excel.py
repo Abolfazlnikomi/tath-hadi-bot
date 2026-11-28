@@ -1,5 +1,6 @@
 from datetime import datetime
 from io import BytesIO
+from re import compile as compile_pattern
 from zipfile import ZipFile
 
 import jdatetime
@@ -19,6 +20,7 @@ HEADERS = {
 }
 STUDENT_PHONE_FIELDS = ("phone", "father_phone", "mother_phone")
 DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
+INVALID_XLSX_TEXT = compile_pattern(r"[^\x09\x0a\x0d\x20-\ud7ff\ue000-\ufffd\U00010000-\U0010ffff]")
 
 
 class ExcelError(ValueError):
@@ -27,6 +29,22 @@ class ExcelError(ValueError):
 
 def normalize(value):
     return str(value if value is not None else "").strip().translate(DIGITS)
+
+
+def discount_text(value):
+    return str(value if value is not None else "").strip()
+
+
+def validate_discount_code(code):
+    if not 1 <= len(code) <= 200:
+        raise ExcelError("عنوان/کد رکورد باید بین ۱ تا ۲۰۰ کاراکتر باشد.")
+    if INVALID_XLSX_TEXT.search(code) or any(character in code for character in "\r\n\t"):
+        raise ExcelError("عنوان/کد باید یک خط و بدون کاراکتر کنترلی باشد.")
+
+
+def validate_discount_description(description):
+    if len(description) > 2000 or INVALID_XLSX_TEXT.search(description):
+        raise ExcelError("توضیحات باید حداکثر ۲۰۰۰ کاراکتر و بدون کاراکتر کنترلی نامعتبر باشد.")
 
 
 def national_id(value):
@@ -67,8 +85,11 @@ def workbook(kind, rows=(), classroom_id=None, session_date=None):
     for cell in sheet[1]:
         cell.font = Font(bold=True, color="FFFFFF")
         cell.fill = PatternFill("solid", fgColor="245B78")
-    for row in rows:
-        sheet.append([str(value) if value is not None else "" for value in row])
+    for index, row in enumerate(rows, 2):
+        values = [str(value) if value is not None else "" for value in row]
+        if kind == "discounts" and any(INVALID_XLSX_TEXT.search(value) for value in values):
+            raise ExcelError(f"ردیف {index} (کد ملی {values[0]}): دادهٔ قبلی کاراکتر ناسازگار با اکسل دارد.")
+        sheet.append(values)
     for row in sheet.iter_rows(min_row=2):
         for cell in row:
             cell.data_type = "s"
@@ -107,7 +128,8 @@ def parse(content, kind, classroom_id, max_rows=10000):
         if "_meta" not in book.sheetnames:
             raise ExcelError("از فایل نمونه دریافتی همین ربات استفاده کنید؛ شیت اطلاعات حذف شده است.")
         metadata = dict(book["_meta"].iter_rows(values_only=True))
-        if metadata.get("kind") != kind or str(metadata.get("classroom_id") or "") != str(classroom_id or ""):
+        if ("classroom_id" not in metadata or metadata.get("kind") != kind
+                or str(metadata["classroom_id"] or "") != str(classroom_id or "")):
             raise ExcelError("این فایل مربوط به کلاس یا عملیات انتخاب‌شده نیست.")
         session_date = metadata.get("session_date")
         if kind == "attendance":
@@ -118,8 +140,13 @@ def parse(content, kind, classroom_id, max_rows=10000):
             if parsed > today()[0]:
                 raise ExcelError("ثبت حضور و غیاب برای آینده مجاز نیست.")
         sheet = book["داده‌ها"]
+        if kind == "discounts" and ((sheet.max_column or 0) > 32 or (sheet.max_row or 0) > 1_048_576):
+            raise ExcelError("ابعاد شیت تخفیف معتبر نیست؛ از فایل خروجی ربات استفاده کنید.")
         iterator = sheet.iter_rows()
-        headers = [cell.value for cell in next(iterator)]
+        headers = [cell.value for cell in next(iterator, ())]
+        if kind == "discounts":
+            while headers and headers[-1] is None:
+                headers.pop()
         if kind == "students":
             headers = [normalize(value) for value in headers]
             while headers and not headers[-1]:
@@ -129,7 +156,9 @@ def parse(content, kind, classroom_id, max_rows=10000):
             raise ExcelError("عنوان ستون‌ها را تغییر ندهید.")
         records, seen = [], set()
         for index, cells in enumerate(iterator, 2):
-            if index > max_rows + 1:
+            if kind == "discounts" and (index > 1_048_576 or len(cells) > 32):
+                raise ExcelError("ابعاد شیت تخفیف معتبر نیست؛ از فایل خروجی ربات استفاده کنید.")
+            if kind != "discounts" and index > max_rows + 1:
                 raise ExcelError(f"حداکثر {max_rows} ردیف مجاز است.")
             if not any(cell.value is not None for cell in cells):
                 continue
@@ -137,7 +166,22 @@ def parse(content, kind, classroom_id, max_rows=10000):
                 raise ExcelError(f"ردیف {index}: استفاده از فرمول مجاز نیست.")
             values = [normalize(cell.value) for cell in cells]
             try:
-                if kind == "students":
+                if kind == "discounts":
+                    if any(values[4:]):
+                        raise ExcelError("داده‌ای در ستون بدون عنوان وجود دارد.")
+                    raw_code = discount_text(cells[2].value)
+                    description = discount_text(cells[3].value)
+                    if not raw_code and not description:
+                        continue
+                    if len(records) >= max_rows:
+                        raise ExcelError(f"حداکثر {max_rows} ردیف دارای کد در هر بار بارگذاری مجاز است.")
+                    code = national_id(cells[0].value)
+                    validate_discount_code(raw_code)
+                    validate_discount_description(description)
+                    record = {"national_id": code, "name": discount_text(cells[1].value),
+                              "code": raw_code, "description": description, "row_number": index}
+                    key = (code, raw_code)
+                elif kind == "students":
                     name, code = values[:2]
                     code = national_id(code)
                     if not name or len(name) > 200:
@@ -170,11 +214,6 @@ def parse(content, kind, classroom_id, max_rows=10000):
                             raise ExcelError("وضعیت فقط حاضر یا غایب است؛ وضعیت خالی مجاز نیست.")
                         record = {"national_id": code, "name": values[1], "status": values[2]}
                         key = code
-                    else:
-                        if not values[2] or len(values[2]) > 200 or len(values[3]) > 2000:
-                            raise ExcelError("کد تخفیف الزامی (حداکثر ۲۰۰) و توضیحات حداکثر ۲۰۰۰ کاراکتر است.")
-                        record = {"national_id": code, "name": values[1], "code": values[2], "description": values[3]}
-                        key = (code, values[2])
                 if key in seen:
                     raise ExcelError("رکورد تکراری در فایل وجود دارد.")
                 seen.add(key)
@@ -182,6 +221,8 @@ def parse(content, kind, classroom_id, max_rows=10000):
             except (ExcelError, ValueError) as error:
                 raise ExcelError(f"ردیف {index}: {error}") from error
         if not records:
+            if kind == "discounts":
+                raise ExcelError("در فایل هیچ کدی برای ثبت وارد نشده است.")
             raise ExcelError("فایل هیچ ردیف داده‌ای ندارد.")
         return {"kind": kind, "classroom_id": classroom_id, "session_date": session_date, "rows": records}
     except ExcelError:

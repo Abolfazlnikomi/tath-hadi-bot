@@ -66,6 +66,15 @@ class Discount(Base):
     description: Mapped[str] = mapped_column(Text, default="")
 
 
+class GlobalDiscount(Base):
+    __tablename__ = "global_discounts"
+    __table_args__ = (UniqueConstraint("student_id", "code"),)
+    id: Mapped[int] = mapped_column(primary_key=True)
+    student_id: Mapped[int] = mapped_column(ForeignKey("students.id"))
+    code: Mapped[str] = mapped_column(String(200))
+    description: Mapped[str] = mapped_column(Text, default="")
+
+
 class AbsenceRequest(Base):
     __tablename__ = "absence_requests"
     id: Mapped[int] = mapped_column(primary_key=True)

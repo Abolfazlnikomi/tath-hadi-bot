@@ -3,10 +3,11 @@ from datetime import date, datetime
 import jdatetime
 from sqlalchemy import delete, or_, select, update
 
+from . import excel
 from .consultation_models import Consultation, ConsultationBooking, ConsultationFamilyClaim
 from .education_models import AbsenceFollowup, FamilyMessage, GuardianLink, HomeworkSubmission
 from .models import (
-    AbsenceRequest, Attendance, Audit, Classroom, CoinAward, Conversation, Discount, Enrollment,
+    AbsenceRequest, Attendance, Audit, Classroom, CoinAward, Conversation, Discount, Enrollment, GlobalDiscount,
     Inbox, LoginThrottle, MeetingInvite, Outbox, Student, utcnow,
 )
 
@@ -18,6 +19,19 @@ def members(session, classroom_id, *, include_inactive=False):
     return list(session.scalars(
         query.order_by(Student.full_name, Student.id)
     ))
+
+
+def discount_students(classroom_id):
+    query = select(Student).where(Student.active.is_(True))
+    if classroom_id is not None:
+        query = query.join(Enrollment).where(Enrollment.classroom_id == classroom_id)
+    return query.order_by(Student.full_name, Student.id)
+
+
+def discount_scope(classroom_id):
+    if classroom_id is None:
+        return GlobalDiscount, {}
+    return Discount, {"classroom_id": classroom_id}
 
 
 def previously_removed(session, student_id, classroom_id):
@@ -85,7 +99,7 @@ def purge_student(session, student):
         ))),
     ).values(status="expired", payload={}))
     session.execute(delete(AbsenceFollowup).where(AbsenceFollowup.attendance_id.in_(attendance_ids)))
-    for model in (Attendance, Discount, AbsenceRequest, CoinAward, MeetingInvite, HomeworkSubmission,
+    for model in (Attendance, Discount, GlobalDiscount, AbsenceRequest, CoinAward, MeetingInvite, HomeworkSubmission,
                   FamilyMessage, GuardianLink, Enrollment):
         session.execute(delete(model).where(model.student_id == student_id))
     session.execute(delete(Audit).where(Audit.details["student_id"].as_integer() == student_id))
@@ -109,21 +123,62 @@ def purge_student(session, student):
 
 
 def validate_import(session, pending):
-    if session.get(Classroom, pending["classroom_id"]) is None:
+    kind, classroom_id = pending["kind"], pending["classroom_id"]
+    if not (kind == "discounts" and classroom_id is None) and (
+            classroom_id is None or session.get(Classroom, classroom_id) is None):
         raise ValueError("کلاس انتخاب‌شده وجود ندارد.")
-    if pending["kind"] == "students":
+    if kind == "students":
         return
-    roster = {student.national_id: student for student in members(session, pending["classroom_id"])}
+    students = (session.scalars(discount_students(classroom_id)) if kind == "discounts"
+                else members(session, classroom_id))
+    roster = {student.national_id: student for student in students}
+    seen = set()
     for index, row in enumerate(pending["rows"], 2):
+        row_number = row.get("row_number", index)
         student = roster.get(row["national_id"])
         if student is None:
-            raise ValueError(f"ردیف {index}: دانش‌آموز عضو فعال این کلاس نیست.")
-        if row["name"] != student.full_name:
-            raise ValueError(f"ردیف {index}: نام با کد ملی در سامانه مطابقت ندارد.")
+            reason = "دانش‌آموز در بات فعال نیست." if classroom_id is None else "دانش‌آموز عضو فعال این کلاس نیست."
+            raise ValueError(f"ردیف {row_number}: {reason}")
+        name, expected_name = row["name"], student.full_name
+        if kind == "discounts":
+            name, expected_name = name.strip(), expected_name.strip()
+        if name != expected_name:
+            raise ValueError(f"ردیف {row_number}: نام با کد ملی در سامانه مطابقت ندارد.")
+        if kind == "discounts":
+            try:
+                excel.validate_discount_code(row["code"])
+                excel.validate_discount_description(row["description"])
+                key = student.id, row["code"]
+                if key in seen:
+                    raise ValueError("رکورد تکراری در فایل وجود دارد.")
+                seen.add(key)
+            except ValueError as error:
+                raise ValueError(f"ردیف {row_number}: {error}") from error
+    return roster
+
+
+def apply_discounts(session, pending, roster):
+    model, scope = discount_scope(pending["classroom_id"])
+    existing = {(item.student_id, item.code): item
+                for item in session.scalars(select(model).filter_by(**scope))}
+    count = 0
+    for row in pending["rows"]:
+        student_id = roster[row["national_id"]].id
+        item = existing.get((student_id, row["code"]))
+        if item is None:
+            session.add(model(**scope, student_id=student_id, code=row["code"], description=row["description"]))
+        elif item.description != row["description"]:
+            item.description = row["description"]
+        else:
+            continue
+        count += 1
+    return count
 
 
 def apply_import(session, pending):
-    validate_import(session, pending)
+    roster = validate_import(session, pending)
+    if pending["kind"] == "discounts":
+        return apply_discounts(session, pending, roster)
     classroom_id = pending["classroom_id"]
     count = 0
     for row in pending["rows"]:
@@ -167,16 +222,6 @@ def apply_import(session, pending):
                     "chat_id": student.chat_id,
                     "text": f"دانش‌آموز گرامی، وضعیت شما برای تاریخ {jalali} ثبت شد: {row['status']}\nکلاس: {classroom.title}",
                 }))
-        else:
-            discount = session.scalar(select(Discount).where(
-                Discount.classroom_id == classroom_id, Discount.student_id == student.id,
-                Discount.code == row["code"],
-            ))
-            if discount is None:
-                session.add(Discount(classroom_id=classroom_id, student_id=student.id,
-                                     code=row["code"], description=row["description"]))
-            else:
-                discount.description = row["description"]
         count += 1
     return count
 

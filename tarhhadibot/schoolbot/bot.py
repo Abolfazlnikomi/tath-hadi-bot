@@ -13,19 +13,20 @@ from .education import EducationMixin
 from .education_access import HOMEWORK_BUTTON, ID_MAX, MENTOR_ADMIN, MENTOR_PANEL, bound_student, identifiers, mentor_active
 from .education_models import GuardianAccount
 from .features import (
-    COINS_ADMIN_BUTTON, COINS_STUDENT_BUTTON, CONSULTATION_BUTTON, FEATURES, REMINDER_BUTTON, TEXT_FEATURES,
-    callback_features, enabled, state_features,
+    COINS_ADMIN_BUTTON, COINS_STUDENT_BUTTON, CONSULTATION_BUTTON, DISCOUNTS_ADMIN_BUTTON, FEATURES, REMINDER_BUTTON,
+    TEXT_FEATURES, callback_features, enabled, state_features,
 )
 from .meetings import MeetingsMixin
 from .mentor_registration import MentorRegistrationMixin
 from .models import (
-    Attendance, Audit, Classroom, Conversation, Discount, Enrollment, LoginThrottle, Outbox, Setting, Student, utcnow,
+    Attendance, Audit, Classroom, Conversation, Discount, Enrollment, GlobalDiscount, LoginThrottle, Outbox, Setting,
+    Student, utcnow,
 )
 from .parent_meetings import PARENT_BUTTON, ParentMeetingsMixin
 from .preferences import is_admin, records_button, records_title, save_setting
 from .reminders import SmartRemindersMixin
 from .service import (
-    apply_import, get_pending_absences, members, previously_removed, purge_student, register_absence,
+    apply_import, discount_scope, discount_students, get_pending_absences, members, previously_removed, purge_student, register_absence,
     revoke_student_access, validate_import,
 )
 
@@ -55,6 +56,7 @@ ADMIN_MENU = [
     ["📊 وضعیت ارسال‌ها", "👤 مدیریت دانش‌آموز"],
     ["⚙️ امکانات بات", "⚙️ تنظیم راه‌های ارتباطی"],
     ["👥 مدیریت ادمین‌ها", "🎁 نام بخش تخفیف/رکوردها"],
+    [DISCOUNTS_ADMIN_BUTTON],
     ["☎️ راه‌های ارتباطی", "لغو"],
     [COINS_ADMIN_BUTTON],
     [MENTOR_ADMIN, MENTOR_PANEL],
@@ -641,10 +643,14 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
                    (Enrollment.student_id == Discount.student_id)).where(
                 Discount.student_id == student.id,
             ).order_by(Discount.id)).all()
+            general_discounts = session.scalars(select(GlobalDiscount).where(
+                GlobalDiscount.student_id == student.id,
+            ).order_by(GlobalDiscount.id))
             title = records_title(session)
             value_label = "کد تخفیف" if title == "تخفیف‌ها" else "عنوان/کد"
-            output = "\n\n".join(f"کلاس: {class_title}\n{value_label}: {item.code}\n{item.description}"
-                                 for item, class_title in discounts)
+            entries = [(item, f"کلاس: {class_title}") for item, class_title in discounts]
+            entries.extend((item, "بدون وابستگی به کلاس") for item in general_discounts)
+            output = "\n\n".join(f"{scope}\n{value_label}: {item.code}\n{item.description}" for item, scope in entries)
             empty = "تخفیفی برای شما ثبت نشده است." if title == "تخفیف‌ها" else f"در بخش «{title}» رکوردی برای شما ثبت نشده است."
             self.say(session, chat_id, (f"{title}\n\n" + output) if output else empty)
         elif text == "☎️ راه‌های ارتباطی":
@@ -682,8 +688,7 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
             [("اکسل حضور و غیاب امروز", f"export:attendance:{identifier}")],
             [("بارگذاری حضور و غیاب", f"upload:attendance:{identifier}")],
             [("ثبت حضور و غیاب داخل بات", f"attend:{identifier}")],
-            [(f"اکسل {title}", f"export:discounts:{identifier}")],
-            [(f"بارگذاری {title}", f"upload:discounts:{identifier}")],
+            [(f"🎁 مدیریت {title}", f"discount_class:{identifier}")],
             [(f"ثبت رکورد در {title}", f"record:{identifier}")],
             [("🪙 ثبت سکه", f"coins:categories:{identifier}:0"),
              ("📥 اکسل سکه‌ها", f"coins:report:{identifier}")],
@@ -746,6 +751,16 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
                     "content": base64.b64encode(content).decode("ascii"),
                 },
             })
+            return
+        if text == DISCOUNTS_ADMIN_BUTTON:
+            self.set_state(state)
+            rows = [[("تخفیف بر اساس کلاس", "discount_classes:0")]]
+            if enabled(session, "excel"):
+                rows += [[("دریافت اکسل همهٔ دانش‌آموزان فعال", "export:discounts:all")],
+                         [("بارگذاری اکسل سراسری", "upload:discounts:all")]]
+            self.say(session, chat_id,
+                     "تخفیف کلاسی فقط در همان کلاس نمایش داده می‌شود. تخفیف سراسری برای هر دانش‌آموز، مستقل از کلاس است.",
+                     inline(rows))
             return
         if text == "🎁 نام بخش تخفیف/رکوردها":
             self.set_state(state, mode="records_title")
@@ -835,13 +850,12 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
             if student is None:
                 self.say(session, chat_id, "دانش‌آموز عضو فعال این کلاس نیست.")
                 return
-            self.set_state(state, mode="record_code", classroom_id=state.data["classroom_id"],
-                           national_id=student.national_id, name=student.full_name)
-            self.say(session, chat_id,
-                     f"دانش‌آموز: {student.full_name}\nعنوان یا کد یکتای رکورد را بفرستید (حداکثر ۲۰۰ کاراکتر)؛ مثلاً کد تخفیف، نمره ریاضی یا لینک دوره.")
+            self.discount_code_prompt(session, chat_id, state, state.data["classroom_id"], student)
         elif mode == "record_code":
-            if not text or len(text) > 200:
-                self.say(session, chat_id, "عنوان/کد رکورد باید بین ۱ تا ۲۰۰ کاراکتر باشد.")
+            try:
+                excel.validate_discount_code(text)
+            except excel.ExcelError as error:
+                self.say(session, chat_id, str(error))
                 return
             self.set_state(state, **{**state.data, "mode": "record_description", "code": text})
             self.say(session, chat_id,
@@ -852,6 +866,11 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
                          "مقدار/توضیحات باید بین ۱ تا ۲۰۰۰ کاراکتر باشد؛ برای خالی ماندن «-» بفرستید.")
                 return
             description = "" if text == "-" else text
+            try:
+                excel.validate_discount_description(description)
+            except excel.ExcelError as error:
+                self.say(session, chat_id, str(error))
+                return
             pending = {"kind": "discounts", "classroom_id": state.data["classroom_id"], "rows": [{
                 "national_id": state.data["national_id"], "name": state.data["name"],
                 "code": state.data["code"], "description": description,
@@ -913,8 +932,8 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
             self.say(session, chat_id, "راه‌های ارتباطی به‌روز شد.")
         elif mode == "upload":
             document = message.get("document")
-            if not document:
-                self.say(session, chat_id, "فایل xlsx تکمیل‌شده همین کلاس را بفرستید.")
+            if not isinstance(document, dict) or not document:
+                self.say(session, chat_id, "فایل xlsx تکمیل‌شده مربوط به همین عملیات را بفرستید.")
                 return
             try:
                 content = self.api.download(document)
@@ -936,6 +955,11 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
                 jalali = jdatetime.date.fromgregorian(date=date.fromisoformat(pending["session_date"])).strftime("%Y/%m/%d")
                 present = sum(row["status"] == "حاضر" for row in pending["rows"])
                 preview += f"تاریخ جلسه: {jalali}\nحاضر: {present} | غایب: {len(pending['rows']) - present}\n"
+            elif pending["kind"] == "discounts":
+                classroom_id = pending["classroom_id"]
+                scope = ("سراسری (مستقل از کلاس)" if classroom_id is None
+                         else f"کلاس {session.get(Classroom, classroom_id).title}")
+                preview += f"محدوده: {scope}\n"
             preview += "ثبت نهایی انجام شود؟ رکوردهای موجود به‌روز می‌شوند و اعضای حذف‌شده از فایل، حذف نخواهند شد."
             self.say(session, chat_id, preview, inline([[("تأیید ثبت", f"confirm:{nonce}"), ("لغو", "cancel")]]))
         elif mode == "broadcast":
@@ -1041,6 +1065,9 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
             required += state_features(state.data)
         if not self.allow(session, chat_id, required):
             self.set_state(state)
+            return
+        if action in ("discount_classes", "discount_class", "discount_roster", "discount_student"):
+            self.discount_callback(session, chat_id, state, action, parts[1:])
             return
         if action in ("archived_students", "student_profile"):
             values = identifiers(parts[1:], ID_MAX)
@@ -1177,8 +1204,8 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
             self.say(session, chat_id, "پیام‌های ناموفق دوباره ارسال شوند؟ خطاهای دائمی ممکن است دوباره شکست بخورند.",
                      inline([[("تأیید", f"confirm:{nonce}"), ("لغو", "cancel")]]))
             return
-        if len(parts) == 2 and parts[1].isdigit():
-            identifier = int(parts[1])
+        if len(parts) == 2 and (values := identifiers(parts[1:], ID_MAX)) is not None:
+            identifier = values[0]
             if action == "page":
                 self.set_state(state)
                 self.classes(session, chat_id, identifier)
@@ -1227,17 +1254,67 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
                            "record": f"برای ثبت رکورد در «{records_title(session)}»، کد ملی دانش‌آموز عضو کلاس را بفرستید."}
                 self.say(session, chat_id, prompts[action])
             return
-        if len(parts) == 3 and parts[1] in ("students", "attendance", "discounts") and parts[2].isdigit():
-            kind, classroom_id = parts[1], int(parts[2])
-            if session.get(Classroom, classroom_id) is None:
+        if (action in ("upload", "template", "export") and len(parts) == 3
+                and parts[1] in ("students", "attendance", "discounts")):
+            kind = parts[1]
+            if kind == "discounts" and parts[2] == "all":
+                classroom_id = None
+            elif (values := identifiers(parts[2:], ID_MAX)) is not None:
+                classroom_id = values[0]
+            else:
+                return
+            if classroom_id is not None and session.get(Classroom, classroom_id) is None:
                 self.say(session, chat_id, "کلاس یافت نشد.")
                 return
             if action == "upload":
                 self.set_state(state, mode="upload", kind=kind, classroom_id=classroom_id)
-                self.say(session, chat_id,
-                         "فایل xlsx تکمیل‌شده همین کلاس را ارسال کنید؛ سپس خلاصه و تأیید نمایش داده می‌شود.")
-            elif action in ("template", "export"):
-                self.export(session, chat_id, kind, classroom_id, action == "template")
+                scope = "سراسری" if classroom_id is None else "همین کلاس"
+                self.say(session, chat_id, f"فایل xlsx تکمیل‌شده {scope} را ارسال کنید؛ سپس خلاصه و تأیید نمایش داده می‌شود.")
+            else:
+                self.export(session, chat_id, kind, classroom_id, action == "template", user_id=user_id)
+
+    def discount_callback(self, session, chat_id, state, action, args):
+        size = 2 if action in ("discount_roster", "discount_student") else 1
+        values = identifiers(args, *((ID_MAX,) * size))
+        if values is None:
+            return
+        self.set_state(state)
+        if action == "discount_classes":
+            self.education_page(session, chat_id, select(Classroom).order_by(Classroom.title, Classroom.id), values[0],
+                                "discount_classes", "کلاس موردنظر برای مدیریت تخفیف را انتخاب کنید:",
+                                lambda classroom: (classroom.title, f"discount_class:{classroom.id}"))
+            return
+        classroom_id = values[0]
+        classroom = session.get(Classroom, classroom_id)
+        if classroom is None:
+            self.say(session, chat_id, "کلاس یافت نشد.")
+            return
+        back = ("بازگشت به تخفیف کلاس", f"discount_class:{classroom_id}")
+        if action == "discount_class":
+            rows = [[("انتخاب دانش‌آموز از فهرست", f"discount_roster:{classroom_id}:0")],
+                    [("ثبت با کد ملی", f"record:{classroom_id}")]]
+            if enabled(session, "excel"):
+                rows += [[("دریافت اکسل تخفیف کلاس", f"export:discounts:{classroom_id}")],
+                         [("بارگذاری اکسل تخفیف کلاس", f"upload:discounts:{classroom_id}")]]
+            rows.append([("فهرست کلاس‌ها", "discount_classes:0")])
+            self.say(session, chat_id, f"{records_title(session)} | کلاس {classroom.title}", inline(rows))
+        elif action == "discount_roster":
+            self.education_page(session, chat_id, discount_students(classroom_id), values[1],
+                                f"discount_roster:{classroom_id}", f"دانش‌آموز کلاس «{classroom.title}» را انتخاب کنید:",
+                                lambda student: (f"{student.full_name} | {student.national_id}",
+                                                 f"discount_student:{classroom_id}:{student.id}"), [back])
+        else:
+            student = session.scalar(discount_students(classroom_id).where(Student.id == values[1]))
+            if student is None:
+                self.say(session, chat_id, "دانش‌آموز عضو فعال این کلاس نیست.", inline([[back]]))
+                return
+            self.discount_code_prompt(session, chat_id, state, classroom_id, student)
+
+    def discount_code_prompt(self, session, chat_id, state, classroom_id, student):
+        self.set_state(state, mode="record_code", classroom_id=classroom_id,
+                       national_id=student.national_id, name=student.full_name)
+        self.say(session, chat_id,
+                 f"دانش‌آموز: {student.full_name}\nعنوان یا کد یکتای رکورد را بفرستید (حداکثر ۲۰۰ کاراکتر)؛ مثلاً کد تخفیف، نمره ریاضی یا لینک دوره.")
 
     def attendance_prompt(self, session, chat_id, state):
         roster = members(session, state.data["classroom_id"])
@@ -1264,37 +1341,52 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
                  f"حاضر: {present} | غایب: {len(roster) - present}\nثبت و ارسال اعلان داخل بات تأیید شود؟",
                  inline([[("تأیید ثبت", f"confirm:{nonce}"), ("لغو", "cancel")]]))
 
-    def export(self, session, chat_id, kind, classroom_id, template=False):
-        roster = members(session, classroom_id, include_inactive=kind == "students")
+    def export(self, session, chat_id, kind, classroom_id, template=False, *, user_id):
         current_date, jalali = excel.today()
         rows = []
         if not template:
-            if kind == "students":
-                rows = [(student.full_name, student.national_id, student.phone,
-                         student.father_phone, student.mother_phone) for student in roster]
-            elif kind == "attendance":
-                from .models import Attendance
-
-                statuses = {item.student_id: item.status for item in session.scalars(select(Attendance).where(
-                    Attendance.classroom_id == classroom_id, Attendance.session_date == current_date,
-                ))}
-                rows = [(student.national_id, student.full_name, statuses.get(student.id, "")) for student in roster]
-            else:
+            if kind == "discounts":
+                model, scope = discount_scope(classroom_id)
+                roster = session.scalars(discount_students(classroom_id))
+                discounts_by_student = {}
+                for item in session.scalars(select(model).filter_by(**scope).order_by(model.id)):
+                    discounts_by_student.setdefault(item.student_id, []).append(item)
                 for student in roster:
-                    discounts = list(session.scalars(select(Discount).where(
-                        Discount.classroom_id == classroom_id, Discount.student_id == student.id,
-                    )))
+                    discounts = discounts_by_student.get(student.id, ())
                     rows.extend(
                         (student.national_id, student.full_name, item.code, item.description) for item in discounts)
                     if not discounts:
                         rows.append((student.national_id, student.full_name, "", ""))
-        content = excel.workbook(kind, rows, classroom_id, current_date.isoformat() if kind == "attendance" else None)
+            elif kind == "students":
+                roster = members(session, classroom_id, include_inactive=True)
+                rows = [(student.full_name, student.national_id, student.phone,
+                         student.father_phone, student.mother_phone) for student in roster]
+            elif kind == "attendance":
+                roster = members(session, classroom_id)
+                statuses = {item.student_id: item.status for item in session.scalars(select(Attendance).where(
+                    Attendance.classroom_id == classroom_id, Attendance.session_date == current_date,
+                ))}
+                rows = [(student.national_id, student.full_name, statuses.get(student.id, "")) for student in roster]
+        try:
+            content = excel.workbook(kind, rows, classroom_id, current_date.isoformat() if kind == "attendance" else None)
+        except excel.ExcelError as error:
+            self.say(session, chat_id, f"فایل ساخته نشد: {error}")
+            return
         optional_phones = "\nدر فایل کاربران فقط نام و کد ملی الزامی‌اند؛ هر سه شماره تماس اختیاری‌اند." if kind == "students" else ""
-        self.queue(session, "sendDocument", {
+        discount_help = ("\nفقط ستون کد و توضیحات را تکمیل کنید. ردیف بدون کد و توضیحات نادیده گرفته می‌شود."
+                         "\nکد ملی و کد تخفیف را به صورت Text نگه دارید." if kind == "discounts" else "")
+        scope_label = "سراسری | مستقل از کلاس" if classroom_id is None else f"کلاس {classroom_id}"
+        scope_filename = "all" if classroom_id is None else classroom_id
+        payload = {
             "chat_id": chat_id,
             "caption": (f"بخش: {records_title(session)}\n" if kind == "discounts" else "")
-                       + f"کلاس {classroom_id} | {jalali}\nعنوان ستون‌ها و شیت مخفی را تغییر ندهید. کد ملی و شماره تماس را به صورت Text نگه دارید."
-                       + optional_phones,
-            "_file": {"name": f"{kind}-{classroom_id}-{current_date.isoformat()}.xlsx",
+                       + f"{scope_label} | {jalali}\nعنوان ستون‌ها و شیت مخفی را تغییر ندهید."
+                       + (discount_help or "\nکد ملی و شماره تماس را به صورت Text نگه دارید.") + optional_phones,
+            "_file": {"name": f"{kind}-{scope_filename}-{current_date.isoformat()}.xlsx",
                       "content": base64.b64encode(content).decode("ascii")},
-        })
+        }
+        if kind == "discounts":
+            session.add(Outbox(method="sendDocument", payload=payload,
+                               dedupe_key=f"discount_export:{user_id}:{secrets.token_hex(12)}"))
+        else:
+            self.queue(session, "sendDocument", payload)
