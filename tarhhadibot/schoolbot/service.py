@@ -20,6 +20,14 @@ def members(session, classroom_id, *, include_inactive=False):
     ))
 
 
+def previously_removed(session, student_id, classroom_id):
+    return session.scalar(select(Audit.id).where(
+        Audit.action == "remove_enrollment",
+        Audit.details["student_id"].as_integer() == student_id,
+        Audit.details["classroom_id"].as_integer() == classroom_id,
+    ).limit(1)) is not None
+
+
 def revoke_student_access(session, student):
     student.active = False
     if student.bale_user_id is not None:
@@ -122,12 +130,13 @@ def apply_import(session, pending):
         student = session.scalar(select(Student).where(Student.national_id == row["national_id"]))
         if pending["kind"] == "students":
             if student is None:
-                student = Student(national_id=row["national_id"], full_name=row["name"], phone=row["phone"])
+                student = Student(national_id=row["national_id"], full_name=row["name"], phone="")
                 session.add(student)
                 session.flush()
             else:
                 student.full_name = row["name"]
-                student.phone = row["phone"]
+            if "phone" in row:
+                student.phone = row["phone"] or ""
             for key in ("father_phone", "mother_phone"):
                 if key in row:
                     setattr(student, key, row[key])

@@ -17,6 +17,7 @@ HEADERS = {
     "discounts": ["کد ملی", "نام و نام خانوادگی", "کد تخفیف", "توضیحات/عنوان دوره"],
     "meeting_invites": ["کد ملی"],
 }
+STUDENT_PHONE_FIELDS = ("phone", "father_phone", "mother_phone")
 DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
 
 
@@ -41,6 +42,15 @@ def phone_number(value, optional=False):
     if not value.isascii() or not value.isdigit() or not 10 <= len(value) <= 15:
         raise ExcelError("شماره تماس باید ۱۰ تا ۱۵ رقم باشد؛ صفر ابتدایی را حفظ کنید.")
     return value
+
+
+def student_phone_columns(headers):
+    required = HEADERS["students"][:2]
+    optional = dict(zip(HEADERS["students"][2:], STUDENT_PHONE_FIELDS))
+    if (headers[:2] != required or len(set(headers)) != len(headers)
+            or any(header not in optional for header in headers[2:])):
+        raise ExcelError("عنوان ستون‌ها را بررسی کنید؛ «نام و نام خانوادگی» و «کد ملی» الزامی‌اند و ستون‌های شماره تماس اختیاری‌اند.")
+    return [(optional[header], header, index) for index, header in enumerate(headers[2:], 2)]
 
 
 def today():
@@ -110,8 +120,12 @@ def parse(content, kind, classroom_id, max_rows=10000):
         sheet = book["داده‌ها"]
         iterator = sheet.iter_rows()
         headers = [cell.value for cell in next(iterator)]
-        legacy_students = kind == "students" and headers == HEADERS[kind][:3]
-        if headers != HEADERS[kind] and not legacy_students:
+        if kind == "students":
+            headers = [normalize(value) for value in headers]
+            while headers and not headers[-1]:
+                headers.pop()
+            phone_columns = student_phone_columns(headers)
+        elif headers != HEADERS[kind]:
             raise ExcelError("عنوان ستون‌ها را تغییر ندهید.")
         records, seen = [], set()
         for index, cells in enumerate(iterator, 2):
@@ -123,16 +137,28 @@ def parse(content, kind, classroom_id, max_rows=10000):
                 raise ExcelError(f"ردیف {index}: استفاده از فرمول مجاز نیست.")
             values = [normalize(cell.value) for cell in cells]
             try:
-                if kind in ("students", "mentors"):
+                if kind == "students":
+                    name, code = values[:2]
+                    code = national_id(code)
+                    if not name or len(name) > 200:
+                        raise ExcelError("نام الزامی و حداکثر ۲۰۰ کاراکتر است.")
+                    if any(values[len(headers):]):
+                        raise ExcelError("داده‌ای در ستون بدون عنوان وجود دارد.")
+                    record = {"national_id": code, "name": name}
+                    for field, header, column in phone_columns:
+                        value = values[column]
+                        if value:
+                            try:
+                                record[field] = None if value == "-" else phone_number(value)
+                            except ExcelError as error:
+                                raise ExcelError(f"ستون «{header}»: {error}") from error
+                    key = code
+                elif kind == "mentors":
                     name, code, phone = values[:3]
                     code = national_id(code)
                     if not name or len(name) > 200:
                         raise ExcelError("نام الزامی و حداکثر ۲۰۰ کاراکتر است.")
                     record = {"national_id": code, "name": name, "phone": phone_number(phone)}
-                    if kind == "students" and not legacy_students:
-                        for key, value in zip(("father_phone", "mother_phone"), values[3:]):
-                            if value:
-                                record[key] = None if value == "-" else phone_number(value)
                     key = code
                 else:
                     code = national_id(values[0])

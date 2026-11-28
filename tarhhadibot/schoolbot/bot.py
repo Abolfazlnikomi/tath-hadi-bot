@@ -10,7 +10,7 @@ from .api import BaleError
 from .coins import CoinsMixin
 from .consultations import ConsultationsMixin
 from .education import EducationMixin
-from .education_access import HOMEWORK_BUTTON, MENTOR_ADMIN, MENTOR_PANEL, bound_student, mentor_active
+from .education_access import HOMEWORK_BUTTON, ID_MAX, MENTOR_ADMIN, MENTOR_PANEL, bound_student, identifiers, mentor_active
 from .education_models import GuardianAccount
 from .features import (
     COINS_ADMIN_BUTTON, COINS_STUDENT_BUTTON, CONSULTATION_BUTTON, FEATURES, REMINDER_BUTTON, TEXT_FEATURES,
@@ -25,12 +25,14 @@ from .parent_meetings import PARENT_BUTTON, ParentMeetingsMixin
 from .preferences import is_admin, records_button, records_title, save_setting
 from .reminders import SmartRemindersMixin
 from .service import (
-    apply_import, get_pending_absences, members, purge_student, register_absence, revoke_student_access, validate_import,
+    apply_import, get_pending_absences, members, previously_removed, purge_student, register_absence,
+    revoke_student_access, validate_import,
 )
 
 REFRESH_BUTTON = "🔄 به‌روزرسانی بات"
 STUDENT_LOGIN_PHONES = {"student_login_father": "پدر", "student_login_mother": "مادر"}
 STUDENT_ID_PROMPT = "لطفاً کد ملی ۱۰ رقمی خود را ارسال کنید."
+ARCHIVED_STUDENTS_BUTTON = ("پرونده‌های غیرفعال و قدیمی", "archived_students:0")
 
 
 def is_refresh(text):
@@ -149,6 +151,39 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
         self.say(session, chat_id,
                  f"مدیر اصلی: {self.config.admin_id}\nمدیر اصلی قابل حذف نیست. ادمین‌های دیگر به مدیریت بات دسترسی دارند، نه مدیریت ادمین‌ها.",
                  inline(rows))
+
+    def archived_students_menu(self, session, chat_id, page):
+        page_size = 10
+        enrolled = select(Enrollment.student_id).where(Enrollment.student_id == Student.id).exists()
+        removed = select(Audit.id).where(
+            Audit.action == "remove_enrollment", Audit.details["student_id"].as_integer() == Student.id,
+        ).exists()
+        records = list(session.scalars(select(Student).where(
+            Student.active.is_(False) | ~enrolled | removed,
+        ).order_by(Student.full_name, Student.id).offset(page * page_size).limit(page_size + 1)))
+        rows = [[(f"{student.full_name} | {student.national_id}", f"student_profile:{student.id}")]
+                for student in records[:page_size]]
+        navigation = []
+        if page:
+            navigation.append(("قبلی", f"archived_students:{page - 1}"))
+        if len(records) > page_size:
+            navigation.append(("بعدی", f"archived_students:{page + 1}"))
+        if navigation:
+            rows.append(navigation)
+        self.say(session, chat_id, "پرونده‌های غیرفعال، بدون کلاس یا دارای سابقهٔ حذف از کلاس:"
+                 if records else "در این صفحه پرونده‌ای پیدا نشد.", inline(rows) if rows else None)
+
+    def student_profile(self, session, chat_id, student):
+        self.say(session, chat_id,
+                 f"{student.full_name}\nکد ملی: {student.national_id}\nشماره: {student.phone or 'ثبت نشده'}"
+                 f"\nپدر: {student.father_phone or 'ثبت نشده'}\nمادر: {student.mother_phone or 'ثبت نشده'}"
+                 f"\nفعال: {'بله' if student.active else 'خیر'}\nمتصل: {'بله' if student.chat_id else 'خیر'}",
+                 inline([
+                     [("قطع دسترسی (حفظ سوابق)" if student.active else "بازگرداندن دسترسی", f"toggle:{student.id}")],
+                     [("قطع اتصال حساب بله", f"unlink:{student.id}")],
+                     [("حذف دائمی پرونده و سوابق", f"purge:{student.id}")],
+                     [ARCHIVED_STUDENTS_BUTTON],
+                 ]))
 
     def allow(self, session, chat_id, features):
         if any(not enabled(session, feature) for feature in features):
@@ -742,7 +777,8 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
             return
         if text == "👤 مدیریت دانش‌آموز":
             self.set_state(state, mode="student_lookup")
-            self.say(session, chat_id, "کد ملی دانش‌آموز را بفرستید.")
+            self.say(session, chat_id, "کد ملی دانش‌آموز را بفرستید یا پرونده‌های قدیمی را باز کنید.",
+                     inline([[ARCHIVED_STUDENTS_BUTTON]]))
             return
         if text == "📊 وضعیت ارسال‌ها":
             counts = session.execute(select(Outbox.status, func.count()).group_by(Outbox.status)).all()
@@ -922,12 +958,18 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
                 return
             student = session.scalar(select(Student).where(Student.national_id == code))
             if not student:
-                self.say(session, chat_id, "دانش‌آموز یافت نشد.")
+                self.say(session, chat_id, "با این کد ملی پرونده‌ای پیدا نشد. فهرست پرونده‌های قدیمی را هم بررسی کنید.",
+                         inline([[ARCHIVED_STUDENTS_BUTTON]]))
                 return
             if mode == "remove":
                 enrollment = session.get(Enrollment, (state.data["classroom_id"], student.id))
                 if not enrollment:
-                    self.say(session, chat_id, "دانش‌آموز عضو این کلاس نیست.")
+                    if previously_removed(session, student.id, state.data["classroom_id"]):
+                        self.set_state(state)
+                        self.student_profile(session, chat_id, student)
+                    else:
+                        self.say(session, chat_id, "دانش‌آموز عضو این کلاس نیست. برای بررسی پروندهٔ سراسری، مدیریت دانش‌آموز را باز کنید.",
+                                 inline([[ARCHIVED_STUDENTS_BUTTON]]))
                     return
                 nonce = secrets.token_hex(8)
                 self.set_state(state, mode="confirm_remove", nonce=nonce, classroom_id=enrollment.classroom_id,
@@ -936,15 +978,7 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
                          inline([[("تأیید قطع دسترسی", f"confirm:{nonce}"), ("لغو", "cancel")]]))
             else:
                 self.set_state(state)
-                self.say(session, chat_id,
-                         f"{student.full_name}\nکد ملی: {student.national_id}\nشماره: {student.phone}"
-                         f"\nپدر: {student.father_phone or 'ثبت نشده'}\nمادر: {student.mother_phone or 'ثبت نشده'}"
-                         f"\nفعال: {'بله' if student.active else 'خیر'}\nمتصل: {'بله' if student.chat_id else 'خیر'}",
-                         inline([
-                             [("قطع دسترسی (حفظ سوابق)" if student.active else "بازگرداندن دسترسی", f"toggle:{student.id}")],
-                             [("قطع اتصال حساب بله", f"unlink:{student.id}")],
-                             [("حذف دائمی پرونده و سوابق", f"purge:{student.id}")],
-                         ]))
+                self.student_profile(session, chat_id, student)
         else:
             self.say(session, chat_id, "از منو گزینه‌ای انتخاب کنید یا «لغو» بفرستید.",
                      self.menu(session, True, user_id))
@@ -1007,6 +1041,20 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
             required += state_features(state.data)
         if not self.allow(session, chat_id, required):
             self.set_state(state)
+            return
+        if action in ("archived_students", "student_profile"):
+            values = identifiers(parts[1:], ID_MAX)
+            if values is None:
+                return
+            self.set_state(state)
+            if action == "archived_students":
+                self.archived_students_menu(session, chat_id, values[0])
+            else:
+                student = session.get(Student, values[0])
+                if student is None:
+                    self.say(session, chat_id, "این پرونده دیگر در بات وجود ندارد.", inline([[ARCHIVED_STUDENTS_BUTTON]]))
+                else:
+                    self.student_profile(session, chat_id, student)
             return
         if action == "mark":
             if (len(parts) != 4 or state.data.get("mode") != "attendance"
@@ -1241,7 +1289,7 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
                     if not discounts:
                         rows.append((student.national_id, student.full_name, "", ""))
         content = excel.workbook(kind, rows, classroom_id, current_date.isoformat() if kind == "attendance" else None)
-        optional_phones = "\nپر کردن شماره تماس پدر و مادر اختیاری است." if kind == "students" else ""
+        optional_phones = "\nدر فایل کاربران فقط نام و کد ملی الزامی‌اند؛ هر سه شماره تماس اختیاری‌اند." if kind == "students" else ""
         self.queue(session, "sendDocument", {
             "chat_id": chat_id,
             "caption": (f"بخش: {records_title(session)}\n" if kind == "discounts" else "")

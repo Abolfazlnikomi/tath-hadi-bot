@@ -61,6 +61,8 @@ def callback_features(data):
         "toggle": ["students"],
         "unlink": ["students"],
         "purge": ["students"],
+        "archived_students": ["students"],
+        "student_profile": ["students"],
         "record": ["discounts"],
         "absence": ["absence"],
         "absence_list": ["absence"],

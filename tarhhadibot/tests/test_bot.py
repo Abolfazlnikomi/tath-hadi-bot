@@ -24,7 +24,7 @@ from schoolbot.parent_meeting_models import MeetingSection, ParentMeeting, Paren
 from schoolbot.parent_meetings import local_time
 from schoolbot.reminders import PHOTO_LIMIT, SmartReminder
 from schoolbot.models import (
-    AbsenceRequest, Attendance, Base, Classroom, CoinAward, CoinCategory, Conversation, Discount, Enrollment,
+    AbsenceRequest, Attendance, Audit, Base, Classroom, CoinAward, CoinCategory, Conversation, Discount, Enrollment,
     Inbox, Meeting, MeetingInvite, Outbox, Setting, Student, utcnow,
 )
 from schoolbot.runtime import Runner
@@ -1245,6 +1245,31 @@ class BotTests(unittest.TestCase):
         self.message("0012345678")
         self.assertIn("موجود نیست", self.latest_text())
 
+    def test_admin_can_find_and_purge_student_removed_by_legacy_workflow(self):
+        owner = self.config.admin_id
+        with self.sessions.begin() as session:
+            apply_import(session, self.pending())
+            session.delete(session.get(Enrollment, (self.class_id, self.student_id)))
+            session.add(Audit(actor_id=owner, action="remove_enrollment",
+                              details={"classroom_id": self.class_id, "student_id": self.student_id}))
+        self.callback(f"remove:{self.class_id}")
+        self.message("0012345678", user=owner)
+        self.assertIn("حذف دائمی پرونده و سوابق", self.button_texts(self.last_payload_for(owner)))
+        self.message("👤 مدیریت دانش‌آموز", user=owner)
+        self.assertIn("پرونده‌های غیرفعال و قدیمی", self.button_texts(self.last_payload_for(owner)))
+        self.callback("archived_students:0", user=25)
+        self.assertIn("مجاز نیست", self.latest_text())
+        self.callback("archived_students:0")
+        self.assertTrue(any("0012345678" in label for label in self.button_texts(self.last_payload_for(owner))))
+        self.callback(f"student_profile:{self.student_id}")
+        self.callback(f"purge:{self.student_id}")
+        self.callback("confirm:" + self.current_nonce())
+        with self.sessions() as session:
+            self.assertIsNone(session.get(Student, self.student_id))
+            self.assertIsNone(session.scalar(select(Attendance).where(Attendance.student_id == self.student_id)))
+        self.callback("archived_students:0")
+        self.assertIn("پرونده‌ای پیدا نشد", self.latest_text())
+
     def test_unlink_allows_rebinding_with_confirmation(self):
         self.login_student()
         self.callback(f"unlink:{self.student_id}")
@@ -1420,6 +1445,20 @@ class BotTests(unittest.TestCase):
         with self.sessions() as session:
             self.assertEqual(session.get(Conversation, self.config.admin_id).data, {})
 
+    def test_upload_students_without_phones_keeps_existing_phone(self):
+        self.api.content = excel.workbook("students", [
+            ("دانش آموز", "0012345678"), ("دانش آموز جدید", "0012345679"),
+        ], self.class_id)
+        self.callback(f"upload:students:{self.class_id}")
+        self.message(user=self.config.admin_id, document={"file_id": "test", "file_name": "test.xlsx"})
+        self.callback("confirm:" + self.current_nonce())
+        with self.sessions() as session:
+            existing = session.get(Student, self.student_id)
+            newcomer = session.scalar(select(Student).where(Student.national_id == "0012345679"))
+            self.assertEqual(existing.phone, "09123456789")
+            self.assertEqual((newcomer.phone, newcomer.father_phone, newcomer.mother_phone), ("", None, None))
+            self.assertIsNotNone(session.get(Enrollment, (self.class_id, newcomer.id)))
+
     def test_broadcast_media_confirm_deduplicated(self):
         self.login_student()
         self.message("📢 پیام همگانی", user=self.config.admin_id)
@@ -1548,6 +1587,25 @@ class ExcelTests(unittest.TestCase):
         parsed = excel.parse(content, "students", 7)
         self.assertEqual(parsed["rows"][0]["national_id"], "0012345678")
         self.assertEqual(parsed["rows"][0]["phone"], "09123456789")
+
+    def test_student_sheet_can_omit_any_optional_contact_columns(self):
+        source = self.file([("نام", "0012345678", None, None, "۰۹۲۲۲۲۲۲۲۲۲")])
+        book = load_workbook(BytesIO(source))
+        book.active.delete_cols(3, 2)
+        output = BytesIO()
+        book.save(output)
+        rows = excel.parse(output.getvalue(), "students", 7)["rows"]
+        self.assertEqual(rows, [{"national_id": "0012345678", "name": "نام", "mother_phone": "09222222222"}])
+        book.active.delete_cols(3)
+        output = BytesIO()
+        book.save(output)
+        book.close()
+        self.assertEqual(excel.parse(output.getvalue(), "students", 7)["rows"],
+                         [{"national_id": "0012345678", "name": "نام"}])
+
+    def test_invalid_supplied_student_phone_identifies_the_column(self):
+        with self.assertRaisesRegex(excel.ExcelError, "ردیف 2: ستون «شماره تماس پدر»"):
+            excel.parse(self.file([("نام", "0012345678", None, "123")]), "students", 7)
 
     def test_wrong_class_and_kind(self):
         content = self.file([("نام", "0012345678", "09123456789")])
