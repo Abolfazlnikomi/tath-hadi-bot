@@ -49,10 +49,13 @@ def class_access(session, owner_id, user_id, classroom_id, feature=None):
     return assignment is not None and (feature is None or bool(assignment.permissions & PERMISSIONS[feature][0]))
 
 
-def class_students(classroom_id):
-    return select(Student).join(Enrollment).where(
-        Enrollment.classroom_id == classroom_id, Student.active.is_(True),
-    )
+def class_students(classroom_id, *, include_inactive=False):
+    query = select(Student).join(Enrollment).where(Enrollment.classroom_id == classroom_id)
+    return query if include_inactive else query.where(Student.active.is_(True))
+
+
+def class_member(session, classroom_id, student_id):
+    return session.scalar(class_students(classroom_id, include_inactive=True).where(Student.id == student_id))
 
 
 def active_member(session, classroom_id, student_id):
@@ -83,10 +86,11 @@ def valid_education_delivery(session, message, owner_id):
     chat_id = message.payload.get("chat_id")
     if parts[0] == "edview":
         _, actor_id, classroom_id, feature, student_id, _ = parts
-        return (feature != "attendance" or enabled(session, "attendance")) and class_access(
-            session, owner_id, int(actor_id), int(classroom_id), feature or None,
+        return (feature != "attendance" or enabled(session, "attendance")) and all(
+            class_access(session, owner_id, int(actor_id), int(classroom_id), permission or None)
+            for permission in feature.split("+")
         ) and (
-            student_id == "0" or active_member(session, int(classroom_id), int(student_id)) is not None
+            student_id == "0" or class_member(session, int(classroom_id), int(student_id)) is not None
         )
     if parts[0] == "edfamily":
         _, message_id, guardian_id = parts

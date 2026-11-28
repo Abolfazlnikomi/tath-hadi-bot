@@ -6,7 +6,7 @@ from sqlalchemy import select
 
 from . import excel
 from .education_access import (
-    ID_MAX, PERMISSIONS, active_member, class_access, class_students, family_recipients, identifiers, mentor_active,
+    ID_MAX, PERMISSIONS, active_member, class_access, class_member, class_students, family_recipients, identifiers, mentor_active,
 )
 from .education_admin import ADMIN_ROUTES, EducationAdminMixin
 from .education_attendance import ATTENDANCE_ROUTES, EducationAttendanceMixin
@@ -199,25 +199,27 @@ class EducationMixin(EducationAdminMixin, EducationAttendanceMixin, EducationHom
                                + ("" if rows else "\nهنوز مجوزی برای این کلاس فعال نیست."),
                                rows + [[("بازگشت به کلاس‌ها", "ed:classes:0")]], scope)
         elif action in ("roster", "family"):
-            self.education_page(session, chat_id, class_students(classroom_id).order_by(Student.full_name, Student.id),
+            query = class_students(classroom_id, include_inactive=True).order_by(Student.active.desc(), Student.full_name, Student.id)
+            self.education_page(session, chat_id, query,
                                 values[1], f"ed:{action}:{classroom_id}",
-                                "فهرست اعضای فعال" if action == "roster" else "انتخاب مخاطب خانواده",
-                                lambda student: (student.full_name,
+                                "فهرست دانش‌آموزان" if action == "roster" else "انتخاب مخاطب خانواده",
+                                lambda student: (student.full_name + ("" if student.active else " (غیرفعال)"),
                                                  f"ed:{'student' if action == 'roster' else 'familycontact'}:{classroom_id}:{student.id}"),
                                 ([("پیام گروهی به اولیای همین کلاس", f"ed:familymsg:{classroom_id}:0")]
                                  if action == "family" else []) + [("بازگشت", back)], scope)
         elif action == "student":
-            student = active_member(session, classroom_id, values[1])
+            student = class_member(session, classroom_id, values[1])
             if student is None:
-                self.say(session, chat_id, "دانش‌آموز عضو فعال این کلاس نیست.")
+                self.say(session, chat_id, "دانش‌آموز در فهرست این کلاس نیست.")
                 return
             contact = "متصل" if student.bale_user_id is not None else "متصل‌نشده"
             can_view_phones = class_access(session, self.config.admin_id, user_id, classroom_id, "family")
             self.education_say(session, chat_id, f"نام: {student.full_name}\nکلاس: {classroom.title}"
                                f"\nشناسه داخلی: {student.id}\nحساب بات: {contact}"
+                               f"\nدسترسی: {'فعال' if student.active else 'غیرفعال'}"
                                + (family_phones(student) if can_view_phones else ""),
                                [[("بازگشت", f"ed:roster:{classroom_id}:0")]],
-                               (user_id, classroom_id, "family" if can_view_phones else feature, student.id))
+                               (user_id, classroom_id, "roster+family" if can_view_phones else feature, student.id))
         elif action in ATTENDANCE_ROUTES:
             self.education_attendance_action(session, chat_id, user_id, state, admin, classroom, action, values)
         elif action in HOMEWORK_ROUTES:
@@ -249,13 +251,13 @@ class EducationMixin(EducationAdminMixin, EducationAttendanceMixin, EducationHom
             self.education_form(session, chat_id, state, "family", "متن پیام به اولیا را بفرستید (حداکثر ۱۵۰۰ نویسه).",
                                 classroom_id=classroom_id, student_id=student_id)
         elif action == "familycontact":
-            student = active_member(session, classroom_id, values[1])
+            student = class_member(session, classroom_id, values[1])
             if student is None:
-                self.say(session, chat_id, "دانش‌آموز عضو فعال این کلاس نیست.")
+                self.say(session, chat_id, "دانش‌آموز در فهرست این کلاس نیست.")
                 return
             self.education_say(session, chat_id, f"اطلاعات تماس خانوادهٔ «{student.full_name}»" + family_phones(student),
-                               [[("ارسال پیام در بله", f"ed:familymsg:{classroom_id}:{student.id}")],
-                                [("بازگشت", f"ed:family:{classroom_id}:0")]],
+                               ([[("ارسال پیام در بله", f"ed:familymsg:{classroom_id}:{student.id}")]]
+                                if student.active else []) + [[("بازگشت", f"ed:family:{classroom_id}:0")]],
                                (user_id, classroom_id, "family", student.id))
 
     def education_message(self, session, chat_id, user_id, state, admin, text):

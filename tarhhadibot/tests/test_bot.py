@@ -6,7 +6,7 @@ from io import BytesIO
 from unittest.mock import patch
 
 from openpyxl import load_workbook
-from sqlalchemy import create_engine, func, select
+from sqlalchemy import create_engine, func, select, text
 
 from schoolbot import excel
 from schoolbot.api import BaleError
@@ -24,8 +24,8 @@ from schoolbot.parent_meeting_models import MeetingSection, ParentMeeting, Paren
 from schoolbot.parent_meetings import local_time
 from schoolbot.reminders import PHOTO_LIMIT, SmartReminder
 from schoolbot.models import (
-    Attendance, Base, Classroom, CoinAward, CoinCategory, Conversation, Discount, Enrollment,
-    Inbox, Outbox, Setting, Student, utcnow,
+    AbsenceRequest, Attendance, Base, Classroom, CoinAward, CoinCategory, Conversation, Discount, Enrollment,
+    Inbox, Meeting, MeetingInvite, Outbox, Setting, Student, utcnow,
 )
 from schoolbot.runtime import Runner
 from schoolbot.service import apply_import
@@ -1162,17 +1162,88 @@ class BotTests(unittest.TestCase):
         with self.sessions() as session:
             self.assertIsNone(session.get(Student, self.student_id).chat_id)
 
-    def test_remove_enrollment_keeps_history(self):
+    def test_removing_student_blocks_access_and_keeps_staff_history(self):
+        self.educational_fixture(permissions=("roster", "family", "attendance"))
+        self.login_student()
         with self.sessions.begin() as session:
             apply_import(session, self.pending())
         self.callback(f"remove:{self.class_id}")
         self.message("0012345678", user=self.config.admin_id)
+        self.callback("confirm:" + self.current_nonce())
         with self.sessions() as session:
-            nonce = session.get(Conversation, self.config.admin_id).data["nonce"]
-        self.callback("confirm:" + nonce)
-        with self.sessions() as session:
-            self.assertIsNone(session.get(Enrollment, (self.class_id, self.student_id)))
+            self.assertIsNotNone(session.get(Enrollment, (self.class_id, self.student_id)))
             self.assertEqual(session.scalar(select(func.count()).select_from(Attendance)), 1)
+            self.assertFalse(session.get(Student, self.student_id).active)
+            self.assertEqual(session.get(Student, self.student_id).father_phone, "09111111111")
+            self.assertGreater(session.scalar(select(func.count()).select_from(Outbox).where(Outbox.status == "expired")), 0)
+        self.message("/start")
+        self.assertIn("دسترسی دانش‌آموز به بات غیرفعال است", self.latest_text())
+        self.callback(f"absence_cls:{self.class_id}", user=25)
+        self.assertIn("دسترسی دانش‌آموز به بات غیرفعال است", self.latest_text())
+        self.message("0012345678", user=26)
+        self.assertIn("موجود نیست", self.latest_text())
+        self.callback(f"ed:roster:{self.class_id}:0", user=41)
+        self.assertTrue(any("غیرفعال" in label for label in self.button_texts(self.last_payload_for(41))))
+        self.callback(f"ed:student:{self.class_id}:{self.student_id}", user=41)
+        self.assertIn("09111111111", self.latest_text())
+        self.callback(f"ed:familycontact:{self.class_id}:{self.student_id}", user=41)
+        self.assertIn("09222222222", self.latest_text())
+        with self.sessions.begin() as session:
+            apply_import(session, self.pending(kind="students"))
+            self.assertFalse(session.get(Student, self.student_id).active)
+        self.callback(f"toggle:{self.student_id}")
+        self.callback("confirm:" + self.current_nonce())
+        self.message("/start")
+        self.assertIn("🏫 کلاس‌های من", self.button_texts(self.last_payload_for(25)))
+
+    def test_only_admin_can_permanently_delete_student_and_related_records(self):
+        if self.engine.dialect.name == "sqlite":
+            with self.engine.begin() as connection:
+                connection.execute(text("PRAGMA foreign_keys=ON"))
+        self.educational_fixture(permissions=("roster", "family"))
+        self.login_student()
+        with self.sessions.begin() as session:
+            apply_import(session, self.pending())
+            attendance = session.scalar(select(Attendance))
+            attendance_id = attendance.id
+            other = Student(national_id="0012345679", full_name="عضو دیگر", phone="09100000000")
+            meeting = Meeting(classroom_id=self.class_id, topic="جلسه", location="مدرسه", starts_at=utcnow())
+            homework = Homework(classroom_id=self.class_id, actor_id=41, title="تمرین", instructions="بخوانید",
+                                due_date=excel.today()[0])
+            session.add_all([other, meeting, homework, GuardianAccount(user_id=50)])
+            session.flush()
+            other_id, meeting_id, homework_id = other.id, meeting.id, homework.id
+            session.add_all([
+                AbsenceFollowup(attendance_id=attendance_id, reason="علت", actor_id=41),
+                AbsenceRequest(student_id=self.student_id, classroom_id=self.class_id, absence_date=excel.today()[0]),
+                Discount(student_id=self.student_id, classroom_id=self.class_id, code="DEMO"),
+                MeetingInvite(meeting_id=meeting_id, student_id=self.student_id),
+                MeetingInvite(meeting_id=meeting_id, student_id=other_id),
+                HomeworkSubmission(homework_id=homework_id, student_id=self.student_id, body="پاسخ"),
+                GuardianLink(student_id=self.student_id, guardian_id=50),
+                FamilyMessage(classroom_id=self.class_id, student_id=self.student_id, actor_id=41, body="پیام"),
+            ])
+        self.callback(f"purge:{self.student_id}", user=41)
+        self.assertIn("مجاز نیست", self.latest_text())
+        self.callback(f"purge:{self.student_id}")
+        self.assertIn("قابل بازگشت نیست", self.latest_text())
+        with self.sessions() as session:
+            self.assertIsNotNone(session.get(Student, self.student_id))
+        self.callback("cancel")
+        self.callback(f"purge:{self.student_id}")
+        self.callback("confirm:" + self.current_nonce())
+        self.assertIn("از پایگاه دادهٔ بات حذف شدند", self.latest_text())
+        with self.sessions() as session:
+            self.assertIsNone(session.get(Student, self.student_id))
+            self.assertIsNone(session.get(AbsenceFollowup, attendance_id))
+            for model in (Enrollment, Attendance, AbsenceRequest, Discount, MeetingInvite, HomeworkSubmission,
+                          GuardianLink, FamilyMessage):
+                self.assertIsNone(session.scalar(select(model).where(model.student_id == self.student_id)), model)
+            self.assertIsNotNone(session.get(MeetingInvite, (meeting_id, other_id)))
+            self.assertIsNotNone(session.get(Homework, homework_id))
+            self.assertIsNotNone(session.get(GuardianAccount, 50))
+        self.message("0012345678")
+        self.assertIn("موجود نیست", self.latest_text())
 
     def test_unlink_allows_rebinding_with_confirmation(self):
         self.login_student()

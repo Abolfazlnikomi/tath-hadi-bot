@@ -4,7 +4,7 @@ from datetime import date
 from sqlalchemy import select
 
 from . import excel
-from .education_access import ID_MAX, active_member, bound_student, identifiers
+from .education_access import ID_MAX, active_member, bound_student, class_member, identifiers
 from .education_models import Homework, HomeworkSubmission
 from .models import Classroom, Enrollment, Outbox, Student, utcnow
 from .preferences import is_admin
@@ -53,21 +53,24 @@ class EducationHomeworkMixin:
             admin = is_admin(session, user_id, self.config.admin_id)
             if not admin:
                 query = query.join(Enrollment, (Enrollment.student_id == Student.id) &
-                                   (Enrollment.classroom_id == classroom_id)).where(Student.active.is_(True))
+                                   (Enrollment.classroom_id == classroom_id))
             self.education_page(session, chat_id, query, values[2], submissions,
                                 f"تحویل‌های «{homework.title}» | مهلت: {jalali_day(homework.due_date)}\n{homework.instructions}",
                                 lambda item: (f"{'✅ ' if item.feedback else ''}{session.get(Student, item.student_id).full_name}",
                                               f"ed:submission:{classroom_id}:{homework.id}:{item.student_id}"),
                                 [("بازگشت", back)], scope)
             return
-        student = active_member(session, classroom_id, values[2])
-        history_only = student is None and is_admin(session, user_id, self.config.admin_id)
-        if history_only:
+        student = class_member(session, classroom_id, values[2])
+        if student is None and is_admin(session, user_id, self.config.admin_id):
             student = session.get(Student, values[2])
+            linked = False
+        else:
+            linked = student is not None
         submission = session.get(HomeworkSubmission, (homework.id, values[2]))
         if student is None or submission is None:
             self.say(session, chat_id, "تحویل موردنظر در کلاس قابل دسترسی نیست.")
             return
+        history_only = not linked or not student.active
         if action == "feedback":
             if history_only:
                 self.say(session, chat_id, "بازخورد فقط برای عضو فعال کلاس ثبت می‌شود.")
@@ -82,7 +85,7 @@ class EducationHomeworkMixin:
             if submission.feedback is not None:
                 body += f"\n\nبازخورد قبلی:\n{submission.feedback}"
             self.education_say(session, chat_id, body, rows + [[("بازگشت", f"{submissions}:0")]],
-                               (user_id, classroom_id, "homework", 0 if history_only else student.id))
+                               (user_id, classroom_id, "homework", student.id if linked else 0))
 
     def education_homework_form(self, session, chat_id, state, data, text):
         from .education import education_date, jalali_day

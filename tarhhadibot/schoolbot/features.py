@@ -60,6 +60,7 @@ def callback_features(data):
         "remove": ["students"],
         "toggle": ["students"],
         "unlink": ["students"],
+        "purge": ["students"],
         "record": ["discounts"],
         "absence": ["absence"],
         "absence_list": ["absence"],

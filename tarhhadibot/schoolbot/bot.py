@@ -24,7 +24,9 @@ from .models import (
 from .parent_meetings import PARENT_BUTTON, ParentMeetingsMixin
 from .preferences import is_admin, records_button, records_title, save_setting
 from .reminders import SmartRemindersMixin
-from .service import apply_import, get_pending_absences, members, register_absence, validate_import
+from .service import (
+    apply_import, get_pending_absences, members, purge_student, register_absence, revoke_student_access, validate_import,
+)
 
 REFRESH_BUTTON = "🔄 به‌روزرسانی بات"
 STUDENT_LOGIN_PHONES = {"student_login_father": "پدر", "student_login_mother": "مادر"}
@@ -186,10 +188,17 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
         state = self.state(session, user_id)
         if state.data and (utcnow() - state.updated_at.replace(tzinfo=utcnow().tzinfo)) > timedelta(hours=2):
             self.set_state(state)
+        blocked = not admin and session.scalar(select(Student.id).where(
+            Student.bale_user_id == user_id, Student.active.is_(False),
+        )) is not None
         if callback:
             callback_id = callback.get("id")
             if (isinstance(callback_id, str) and callback_id) or type(callback_id) is int:
                 self.queue(session, "answerCallbackQuery", {"callback_query_id": str(callback_id)})
+            if blocked:
+                self.say(session, chat_id, "دسترسی دانش‌آموز به بات غیرفعال است؛ با مدیریت تماس بگیرید.",
+                         {"remove_keyboard": True})
+                return
             data = callback.get("data")
             if not isinstance(data, str) or not data:
                 return
@@ -240,6 +249,10 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
             return
         raw_text = message.get("text")
         if not admin and not isinstance(raw_text, str):
+            return
+        if blocked:
+            self.say(session, chat_id, "دسترسی دانش‌آموز به بات غیرفعال است؛ با مدیریت تماس بگیرید.",
+                     {"remove_keyboard": True})
             return
         text = raw_text.strip() if isinstance(raw_text, str) else ""
         if text.split(maxsplit=1)[:1] == ["/start"]:
@@ -641,7 +654,7 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
              ("📥 اکسل سکه‌ها", f"coins:report:{identifier}")],
             [("🎓 پنل آموزشی کلاس", f"ed:class:{identifier}")],
             [("ارسال پیام به کلاس", f"broadcast:{identifier}")],
-            [("حذف عضویت دانش‌آموز", f"remove:{identifier}")],
+            [("قطع دسترسی دانش‌آموز (حفظ سوابق)", f"remove:{identifier}")],
         ]
         rows = [[(btn_title, data) for btn_title, data in row
                  if all(enabled(session, feature) for feature in callback_features(data))] for row in rows]
@@ -919,15 +932,18 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
                 nonce = secrets.token_hex(8)
                 self.set_state(state, mode="confirm_remove", nonce=nonce, classroom_id=enrollment.classroom_id,
                                student_id=student.id)
-                self.say(session, chat_id, f"عضویت {student.full_name} از کلاس حذف شود؟ سوابق حفظ می‌شوند.",
-                         inline([[("حذف عضویت", f"confirm:{nonce}"), ("لغو", "cancel")]]))
+                self.say(session, chat_id, f"دسترسی «{student.full_name}» به کل بات قطع شود؟ پرونده و سوابق همهٔ کلاس‌ها حفظ می‌شوند.",
+                         inline([[("تأیید قطع دسترسی", f"confirm:{nonce}"), ("لغو", "cancel")]]))
             else:
                 self.set_state(state)
                 self.say(session, chat_id,
-                         f"{student.full_name}\nکد ملی: {student.national_id}\nشماره: {student.phone}\nفعال: {'بله' if student.active else 'خیر'}\nمتصل: {'بله' if student.chat_id else 'خیر'}",
+                         f"{student.full_name}\nکد ملی: {student.national_id}\nشماره: {student.phone}"
+                         f"\nپدر: {student.father_phone or 'ثبت نشده'}\nمادر: {student.mother_phone or 'ثبت نشده'}"
+                         f"\nفعال: {'بله' if student.active else 'خیر'}\nمتصل: {'بله' if student.chat_id else 'خیر'}",
                          inline([
-                             [("غیرفعال‌سازی" if student.active else "فعال‌سازی", f"toggle:{student.id}")],
+                             [("قطع دسترسی (حفظ سوابق)" if student.active else "بازگرداندن دسترسی", f"toggle:{student.id}")],
                              [("قطع اتصال حساب بله", f"unlink:{student.id}")],
+                             [("حذف دائمی پرونده و سوابق", f"purge:{student.id}")],
                          ]))
         else:
             self.say(session, chat_id, "از منو گزینه‌ای انتخاب کنید یا «لغو» بفرستید.",
@@ -1064,20 +1080,38 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
                          f"پیام برای {len(targets)} نفر در صف قرار گرفت. نتیجه از «وضعیت ارسال‌ها» قابل مشاهده است.")
             elif mode == "confirm_remove":
                 enrollment = session.get(Enrollment, (state.data["classroom_id"], state.data["student_id"]))
-                if enrollment:
-                    session.delete(enrollment)
-                self.audit(session, user_id, "remove_enrollment", classroom_id=state.data["classroom_id"],
-                           student_id=state.data["student_id"])
-                self.say(session, chat_id, "عضویت حذف شد؛ سوابق حضور و غیاب و تخفیف‌ها حفظ شدند.")
+                student = session.get(Student, state.data["student_id"])
+                if enrollment and student:
+                    revoke_student_access(session, student)
+                    self.audit(session, user_id, "deactivate_student", classroom_id=enrollment.classroom_id,
+                               student_id=student.id)
+                    self.say(session, chat_id, "دسترسی دانش‌آموز به بات قطع شد؛ پرونده و سوابق حفظ شدند.")
+                else:
+                    self.say(session, chat_id, "دانش‌آموز دیگر در فهرست کلاس نیست.")
             elif mode == "confirm_student":
                 student = session.get(Student, state.data["student_id"])
-                if state.data["operation"] == "unlink":
+                operation = state.data["operation"]
+                if student is None:
+                    self.say(session, chat_id, "دانش‌آموز یافت نشد.")
+                elif operation == "purge":
+                    purge_student(session, student)
+                    self.audit(session, user_id, "purge_student")
+                    self.say(session, chat_id, "پرونده و سوابق اختصاصی دانش‌آموز از پایگاه دادهٔ بات حذف شدند.")
+                elif operation == "unlink":
                     student.bale_user_id = None
                     student.chat_id = None
+                    self.audit(session, user_id, "unlink_student", student_id=student.id)
+                    self.say(session, chat_id, "اتصال حساب بله قطع شد.")
+                elif operation in ("deactivate", "reactivate"):
+                    if operation == "deactivate":
+                        revoke_student_access(session, student)
+                    else:
+                        student.active = True
+                    self.audit(session, user_id, operation + "_student", student_id=student.id)
+                    self.say(session, chat_id, "دسترسی دانش‌آموز قطع شد؛ سوابق حفظ شدند." if not student.active
+                             else "دسترسی دانش‌آموز بازگردانده شد.")
                 else:
-                    student.active = not student.active
-                self.audit(session, user_id, state.data["operation"] + "_student", student_id=student.id)
-                self.say(session, chat_id, "تغییر انجام شد.")
+                    self.say(session, chat_id, "درخواست منقضی شده است؛ دوباره اقدام کنید.")
             elif mode == "confirm_retry":
                 failed = list(session.scalars(
                     select(Outbox).where(Outbox.status == "failed", Outbox.method != "answerCallbackQuery")))
@@ -1101,13 +1135,23 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
                 self.set_state(state)
                 self.classes(session, chat_id, identifier)
                 return
-            if action in ("toggle", "unlink"):
+            if action in ("toggle", "unlink", "purge"):
                 student = session.get(Student, identifier)
                 if student:
                     nonce = secrets.token_hex(8)
-                    self.set_state(state, mode="confirm_student", nonce=nonce, student_id=identifier, operation=action)
-                    self.say(session, chat_id, f"تغییر وضعیت یا اتصال {student.full_name} تأیید شود؟",
-                             inline([[("تأیید", f"confirm:{nonce}"), ("لغو", "cancel")]]))
+                    operation = action
+                    if action == "toggle":
+                        operation = "deactivate" if student.active else "reactivate"
+                    self.set_state(state, mode="confirm_student", nonce=nonce, student_id=identifier, operation=operation)
+                    prompts = {
+                        "purge": f"همهٔ اطلاعات و سوابق اختصاصی «{student.full_name}» از بات پاک شود؟ این کار قابل بازگشت نیست.",
+                        "deactivate": f"دسترسی «{student.full_name}» به بات قطع شود؟ سوابق حفظ می‌شوند.",
+                        "reactivate": f"دسترسی «{student.full_name}» به بات دوباره فعال شود؟",
+                        "unlink": f"اتصال حساب بلهٔ «{student.full_name}» قطع شود؟",
+                    }
+                    self.say(session, chat_id, prompts[operation],
+                             inline([[("تأیید حذف دائمی" if action == "purge" else "تأیید", f"confirm:{nonce}"),
+                                      ("لغو", "cancel")]]))
                 return
             classroom = session.get(Classroom, identifier)
             if classroom is None:
@@ -1173,7 +1217,7 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
                  inline([[("تأیید ثبت", f"confirm:{nonce}"), ("لغو", "cancel")]]))
 
     def export(self, session, chat_id, kind, classroom_id, template=False):
-        roster = members(session, classroom_id)
+        roster = members(session, classroom_id, include_inactive=kind == "students")
         current_date, jalali = excel.today()
         rows = []
         if not template:

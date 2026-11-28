@@ -4,7 +4,7 @@ from datetime import date
 from sqlalchemy import select
 
 from . import excel
-from .education_access import ID_MAX, active_member, identifiers
+from .education_access import ID_MAX, active_member, class_member, identifiers
 from .education_models import AbsenceFollowup
 from .models import Attendance, Enrollment, Student
 from .preferences import is_admin
@@ -57,7 +57,7 @@ class EducationAttendanceMixin:
             ).order_by(Attendance.session_date.desc(), Attendance.id.desc())
             if not admin:
                 query = query.join(Enrollment, (Enrollment.student_id == Student.id) &
-                                   (Enrollment.classroom_id == classroom_id)).where(Student.active.is_(True))
+                                   (Enrollment.classroom_id == classroom_id))
             if action == "referrals":
                 query = query.join(AbsenceFollowup).where(
                     AbsenceFollowup.referred.is_(True), AbsenceFollowup.resolved.is_(False),
@@ -70,12 +70,15 @@ class EducationAttendanceMixin:
             return
         attendance = session.get(Attendance, values[1])
         if attendance is None or attendance.classroom_id != classroom_id or attendance.status != "غایب" or (
-                not admin and not active_member(session, classroom_id, attendance.student_id)):
+                not admin and not class_member(session, classroom_id, attendance.student_id)):
             self.say(session, chat_id, "این غیبت در کلاس قابل دسترسی نیست.")
             return
         student = session.get(Student, attendance.student_id)
         record = session.get(AbsenceFollowup, attendance.id)
         source = f"ed:absenceview:{classroom_id}:{attendance.id}"
+        if action == "followup" and not admin and not student.active:
+            self.say(session, chat_id, "سوابق دانش‌آموز غیرفعال فقط برای مشاهده در دسترس است.")
+            return
         if action == "followup":
             self.education_form(session, chat_id, state, "followup",
                                 "علت غیبت را در خط اول و برای ارجاع در خط دوم «ارجاع» یا «بدون ارجاع» بنویسید.\n"
@@ -88,7 +91,7 @@ class EducationAttendanceMixin:
             self.education_preview(session, chat_id, state, "resolve", "این ارجاع به‌عنوان رسیدگی‌شده بسته شود؟",
                                    source, classroom_id=classroom_id, attendance_id=attendance.id)
         else:
-            rows = [[("ثبت علت / ارجاع", f"ed:followup:{classroom_id}:{attendance.id}")]]
+            rows = [[("ثبت علت / ارجاع", f"ed:followup:{classroom_id}:{attendance.id}")]] if admin or student.active else []
             if admin and record and record.referred and not record.resolved:
                 rows.append([("✅ بستن ارجاع", f"ed:resolve:{classroom_id}:{attendance.id}")])
             status = "رسیدگی‌شده" if record and record.resolved else "ارجاع به مدیریت" if record and record.referred else "بدون ارجاع"

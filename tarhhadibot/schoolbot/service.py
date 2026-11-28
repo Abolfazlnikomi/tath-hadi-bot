@@ -1,17 +1,103 @@
 from datetime import date, datetime
 
 import jdatetime
-from sqlalchemy import select
+from sqlalchemy import delete, or_, select, update
 
-from .models import AbsenceRequest, Attendance, Classroom, Discount, Enrollment, Outbox, Student, utcnow
+from .consultation_models import Consultation, ConsultationBooking, ConsultationFamilyClaim
+from .education_models import AbsenceFollowup, FamilyMessage, GuardianLink, HomeworkSubmission
+from .models import (
+    AbsenceRequest, Attendance, Audit, Classroom, CoinAward, Conversation, Discount, Enrollment,
+    Inbox, LoginThrottle, MeetingInvite, Outbox, Student, utcnow,
+)
 
 
-def members(session, classroom_id):
+def members(session, classroom_id, *, include_inactive=False):
+    query = select(Student).join(Enrollment).where(Enrollment.classroom_id == classroom_id)
+    if not include_inactive:
+        query = query.where(Student.active.is_(True))
     return list(session.scalars(
-        select(Student).join(Enrollment).where(
-            Enrollment.classroom_id == classroom_id, Student.active.is_(True),
-        ).order_by(Student.full_name, Student.id)
+        query.order_by(Student.full_name, Student.id)
     ))
+
+
+def revoke_student_access(session, student):
+    student.active = False
+    if student.bale_user_id is not None:
+        session.execute(delete(Conversation).where(Conversation.user_id == student.bale_user_id))
+    if student.chat_id is not None:
+        session.execute(update(Outbox).where(
+            Outbox.status.in_(("pending", "failed")),
+            Outbox.payload["chat_id"].as_integer() == student.chat_id,
+        ).values(status="expired", payload={}))
+
+
+def purge_student(session, student):
+    student_id, user_id = student.id, student.bale_user_id
+    revoke_student_access(session, student)
+    claims = ConsultationFamilyClaim
+    bookings = list(session.scalars(select(ConsultationBooking).where(or_(
+        ConsultationBooking.slot_id.in_(select(claims.slot_id).where(claims.student_id == student_id)),
+        ConsultationBooking.booked_by == user_id if user_id is not None else False,
+    ))))
+    session.execute(delete(claims).where(claims.student_id == student_id))
+    for booking in bookings:
+        remaining = select(claims.student_id).where(claims.slot_id == booking.slot_id)
+        if booking.booked_by == user_id or session.scalar(remaining.limit(1)) is None:
+            session.execute(delete(claims).where(claims.slot_id == booking.slot_id))
+            session.delete(booking)
+        else:
+            classroom_id = session.get(Consultation, booking.consultation_id).classroom_id
+            booking.student_names = "، ".join(session.scalars(
+                select(Student.full_name).join(Enrollment).where(
+                    Enrollment.classroom_id == classroom_id, Student.id.in_(remaining),
+                ).order_by(Student.full_name, Student.id)
+            ))
+
+    attendance_ids = select(Attendance.id).where(Attendance.student_id == student_id)
+    award_ids = {str(value) for value in session.scalars(select(CoinAward.id).where(CoinAward.student_id == student_id))}
+    message_ids = {str(value) for value in session.scalars(select(FamilyMessage.id).where(FamilyMessage.student_id == student_id))}
+    session.execute(delete(Outbox).where(or_(
+        Outbox.dedupe_key.like(f"meeting:%:{student_id}:%"),
+        Outbox.dedupe_key.like(f"edview:%:%:%:{student_id}:%"),
+        Outbox.dedupe_key.like(f"edfeedback:%:{student_id}:%"),
+    )))
+    if award_ids or message_ids:
+        for notice in session.scalars(select(Outbox).where(or_(
+            Outbox.dedupe_key.startswith("coins:"), Outbox.dedupe_key.startswith("edfamily:"),
+        ))):
+            kind, record_id, _ = notice.dedupe_key.split(":")
+            if record_id in (award_ids if kind == "coins" else message_ids):
+                session.delete(notice)
+    filename = Outbox.payload["_file"]["name"].as_string()
+    session.execute(update(Outbox).where(
+        Outbox.method == "sendDocument", Outbox.status.in_(("pending", "failed")),
+        or_(*(filename.startswith(prefix) for prefix in (
+            "students-", "attendance-", "discounts-", "coins-", "absence_requests_",
+            "meeting-", "parent-meeting-", "consultation-",
+        ))),
+    ).values(status="expired", payload={}))
+    session.execute(delete(AbsenceFollowup).where(AbsenceFollowup.attendance_id.in_(attendance_ids)))
+    for model in (Attendance, Discount, AbsenceRequest, CoinAward, MeetingInvite, HomeworkSubmission,
+                  FamilyMessage, GuardianLink, Enrollment):
+        session.execute(delete(model).where(model.student_id == student_id))
+    session.execute(delete(Audit).where(Audit.details["student_id"].as_integer() == student_id))
+    if user_id is not None:
+        session.execute(delete(LoginThrottle).where(LoginThrottle.user_id == user_id))
+        session.execute(delete(Inbox).where(or_(
+            Inbox.payload["message"]["from"]["id"].as_integer() == user_id,
+            Inbox.payload["callback_query"]["from"]["id"].as_integer() == user_id,
+        )))
+        session.execute(delete(Audit).where(Audit.actor_id == user_id, Audit.action.in_(
+            ("student_login", "register_absence", "consultation_book"),
+        )))
+    for conversation in session.scalars(select(Conversation)):
+        data = conversation.data
+        if (data.get("student_id") == student_id or data.get("national_id") == student.national_id
+                or student_id in data.get("roster", ())
+                or (data.get("mode") == "confirm_import" and
+                    any(row.get("national_id") == student.national_id for row in data["pending"]["rows"]))):
+            conversation.data = {}
+    session.delete(student)
 
 
 def validate_import(session, pending):
@@ -42,7 +128,6 @@ def apply_import(session, pending):
             else:
                 student.full_name = row["name"]
                 student.phone = row["phone"]
-                student.active = True
             for key in ("father_phone", "mother_phone"):
                 if key in row:
                     setattr(student, key, row[key])
