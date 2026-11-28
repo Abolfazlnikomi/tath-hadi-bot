@@ -14,12 +14,13 @@ from schoolbot.bot import REFRESH_BUTTON
 from schoolbot.config import Config
 from schoolbot.consultation_models import Consultation, ConsultationBooking, ConsultationFamilyClaim, ConsultationSlot
 from schoolbot.consultations import parse_consultation_slots
-from schoolbot.education_access import HOMEWORK_BUTTON, MENTOR_ADMIN, MENTOR_PANEL, PERMISSIONS
+from schoolbot.education_access import MENTOR_ADMIN, MENTOR_PANEL, PERMISSIONS
 from schoolbot.education_models import (
     AbsenceFollowup, FamilyMessage, GuardianAccount, GuardianLink, Homework, HomeworkSubmission, Mentor, MentorClass,
     MentorRegistration, SessionReport,
 )
 from schoolbot.features import COINS_ADMIN_BUTTON, COINS_STUDENT_BUTTON, CONSULTATION_BUTTON, DISCOUNTS_ADMIN_BUTTON, REMINDER_BUTTON
+from schoolbot.features import HOMEWORK_BUTTON, MY_CLASSES_BUTTON
 from schoolbot.parent_meeting_models import MeetingSection, ParentMeeting, ParentMeetingClass
 from schoolbot.parent_meetings import local_time
 from schoolbot.reminders import PHOTO_LIMIT, SmartReminder
@@ -1038,6 +1039,60 @@ class BotTests(unittest.TestCase):
         self.assertEqual(self.button_texts(self.last_payload_for(25)), remaining)
         self.callback("feature:discounts:1")
         self.assertIn("🎁 تخفیف‌های من", self.button_texts(self.last_payload_for(25)))
+
+    def test_my_classes_can_be_disabled_independently(self):
+        owner = self.config.admin_id
+        self.login_student()
+        self.message("⚙️ امکانات بات", user=owner)
+        self.assertIn("✅ فعال | کلاس‌های من", self.button_texts(self.last_payload_for(owner)))
+        self.assertIn("✅ فعال | تکالیف من", self.button_texts(self.last_payload_for(owner)))
+        self.callback("feature:my_classes:0", user=25)
+        self.assertIn("دسترسی مجاز نیست", self.latest_text())
+        self.callback("feature:my_classes:0")
+        keyboard = self.button_texts(self.last_payload_for(25))
+        self.assertNotIn(MY_CLASSES_BUTTON, keyboard)
+        self.assertIn(HOMEWORK_BUTTON, keyboard)
+        self.message(MY_CLASSES_BUTTON)
+        self.assertIn("غیرفعال", self.latest_text())
+        self.message("🏫 کلاس‌ها", user=owner)
+        self.assertIn("ریاضی", self.button_texts(self.last_payload_for(owner)))
+        self.callback("feature:my_classes:1")
+        self.assertIn(MY_CLASSES_BUTTON, self.button_texts(self.last_payload_for(25)))
+        self.message(MY_CLASSES_BUTTON)
+        self.assertIn("ریاضی", self.latest_text())
+
+    def test_student_homework_toggle_blocks_stale_buttons_and_preserves_homework(self):
+        owner = self.config.admin_id
+        self.login_student()
+        with self.sessions.begin() as session:
+            homework = Homework(classroom_id=self.class_id, actor_id=owner, title="تمرین",
+                                due_date=excel.today()[0], instructions="متن تمرین")
+            session.add(homework)
+            session.flush()
+            homework_id = homework.id
+        self.callback(f"hw:submit:{homework_id}", user=25)
+        self.message("پاسخ تأییدنشده")
+        nonce = self.current_nonce(25)
+        self.callback("feature:student_homework:0")
+        keyboard = self.button_texts(self.last_payload_for(25))
+        self.assertNotIn(HOMEWORK_BUTTON, keyboard)
+        self.assertIn(MY_CLASSES_BUTTON, keyboard)
+        self.message(HOMEWORK_BUTTON)
+        self.assertIn("غیرفعال", self.latest_text())
+        self.callback(f"hw:open:{homework_id}", user=25)
+        self.assertIn("غیرفعال", self.latest_text())
+        self.callback(f"hw:confirm:{nonce}", user=25)
+        self.assertIn("غیرفعال", self.latest_text())
+        self.callback(f"ed:homework:{self.class_id}:0")
+        self.assertTrue(any("تمرین" in label for label in self.button_texts(self.last_payload_for(owner))))
+        self.callback("feature:student_homework:1")
+        self.assertIn(HOMEWORK_BUTTON, self.button_texts(self.last_payload_for(25)))
+        self.callback(f"hw:confirm:{nonce}", user=25)
+        self.assertIn("منقضی", self.latest_text())
+        with self.sessions() as session:
+            self.assertIsNone(session.get(HomeworkSubmission, (homework_id, self.student_id)))
+        self.message(HOMEWORK_BUTTON)
+        self.assertIn("ریاضی | تمرین", self.button_texts(self.last_payload_for(25)))
 
     def test_rename_records_section_keeps_existing_data_and_refreshes_menu(self):
         self.login_student()

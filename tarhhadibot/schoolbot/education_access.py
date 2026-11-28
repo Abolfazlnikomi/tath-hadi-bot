@@ -10,7 +10,6 @@ from .preferences import is_admin
 
 MENTOR_ADMIN = "👥 مدیریت مربیان"
 MENTOR_PANEL = "🎓 پنل آموزشی"
-HOMEWORK_BUTTON = "📚 تکالیف من"
 PERMISSIONS = {
     "roster": (1, "فهرست دانش‌آموزان"),
     "reports": (2, "گزارش جلسه"),
@@ -102,7 +101,7 @@ def valid_education_delivery(session, message, owner_id):
         )
     _, homework_id, student_id, _ = parts
     homework = session.get(Homework, int(homework_id))
-    if homework is None:
+    if homework is None or not enabled(session, "student_homework"):
         return False
     student = active_member(session, homework.classroom_id, int(student_id))
     return (student is not None and student.chat_id == chat_id and student.bale_user_id is not None

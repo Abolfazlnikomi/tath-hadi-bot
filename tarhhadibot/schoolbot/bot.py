@@ -3,18 +3,18 @@ import secrets
 from datetime import date, timedelta
 
 import jdatetime
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 
 from . import excel
 from .api import BaleError
 from .coins import CoinsMixin
 from .consultations import ConsultationsMixin
 from .education import EducationMixin
-from .education_access import HOMEWORK_BUTTON, ID_MAX, MENTOR_ADMIN, MENTOR_PANEL, bound_student, identifiers, mentor_active
+from .education_access import ID_MAX, MENTOR_ADMIN, MENTOR_PANEL, bound_student, identifiers, mentor_active
 from .education_models import GuardianAccount
 from .features import (
-    COINS_ADMIN_BUTTON, COINS_STUDENT_BUTTON, CONSULTATION_BUTTON, DISCOUNTS_ADMIN_BUTTON, FEATURES, REMINDER_BUTTON,
-    TEXT_FEATURES, callback_features, enabled, state_features,
+    COINS_ADMIN_BUTTON, COINS_STUDENT_BUTTON, CONSULTATION_BUTTON, DISCOUNTS_ADMIN_BUTTON, FEATURES, HOMEWORK_BUTTON,
+    MY_CLASSES_BUTTON, REMINDER_BUTTON, TEXT_FEATURES, callback_features, enabled, state_features,
 )
 from .meetings import MeetingsMixin
 from .mentor_registration import MentorRegistrationMixin
@@ -42,7 +42,7 @@ def is_refresh(text):
     return text == "/refresh" or compact in {"بهروزرسانی", "بروزرسانی", "بهروزرسانیبات", "بروزرسانیبات"}
 
 STUDENT_MENU = [
-    ["📋 حضور و غیاب من", "🏫 کلاس‌های من"],
+    ["📋 حضور و غیاب من", MY_CLASSES_BUTTON],
     ["📝 ثبت عدم حضور", "🎁 تخفیف‌های من"],
     ["☎️ راه‌های ارتباطی"],
     [COINS_STUDENT_BUTTON],
@@ -595,7 +595,7 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
             self.say(session, chat_id, preview, inline([[("تأیید و ارسال", f"confirm:{nonce}"), ("لغو", "cancel")]]))
             return
 
-        if text == "🏫 کلاس‌های من":
+        if text == MY_CLASSES_BUTTON:
             classes = session.execute(
                 select(Classroom)
                     .join(Enrollment, Enrollment.classroom_id == Classroom.id)
@@ -1046,16 +1046,16 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
         if action == "feature":
             if len(parts) != 3 or parts[1] not in FEATURES or parts[2] not in ("0", "1"):
                 return
-            key = "feature:" + parts[1]
-            setting = session.get(Setting, key)
-            if setting is None:
-                session.add(Setting(key=key, value=parts[2]))
-            else:
-                setting.value = parts[2]
-            self.audit(session, user_id, "update_feature", feature=parts[1], enabled=parts[2] == "1")
+            _, feature, value = parts
+            save_setting(session, "feature:" + feature, value)
+            self.audit(session, user_id, "update_feature", feature=feature, enabled=value == "1")
             self.set_state(state)
             session.flush()
-            if parts[1] in ("attendance", "discounts", "contacts", "coins", "consultations"):
+            if feature == "student_homework" and value == "0":
+                session.execute(update(Conversation).where(
+                    Conversation.data["mode"].as_string().in_(("student_homework_form", "student_homework_confirm")),
+                ).values(data={}))
+            if feature in ("attendance", "discounts", "contacts", "coins", "consultations", "my_classes", "student_homework"):
                 self.refresh_student_menus(session)
             self.feature_menu(session, chat_id)
             self.home(session, chat_id, True, user_id)

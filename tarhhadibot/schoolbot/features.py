@@ -6,10 +6,14 @@ COINS_STUDENT_BUTTON = "🪙 سکه‌های هادی"
 REMINDER_BUTTON = "🔔 یادآوری هوشمند"
 CONSULTATION_BUTTON = "🗓 مشاوره"
 DISCOUNTS_ADMIN_BUTTON = "🎁 مدیریت تخفیف‌ها"
+MY_CLASSES_BUTTON = "🏫 کلاس‌های من"
+HOMEWORK_BUTTON = "📚 تکالیف من"
 
 
 FEATURES = {
     "students": "مدیریت و بارگذاری کاربران",
+    "my_classes": "کلاس‌های من",
+    "student_homework": "تکالیف من",
     "consultations": "مشاوره",
     "attendance": "حضور و غیاب",
     "manual_attendance": "ثبت حضور و غیاب بدون اکسل",
@@ -36,6 +40,8 @@ TEXT_FEATURES = {
     "👤 مدیریت دانش‌آموز": "students",
     "🎁 نام بخش تخفیف/رکوردها": "discounts",
     DISCOUNTS_ADMIN_BUTTON: "discounts",
+    MY_CLASSES_BUTTON: "my_classes",
+    HOMEWORK_BUTTON: "student_homework",
     COINS_ADMIN_BUTTON: "coins",
     COINS_STUDENT_BUTTON: "coins",
     REMINDER_BUTTON: "reminders",

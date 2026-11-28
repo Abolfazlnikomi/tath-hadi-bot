@@ -6,6 +6,7 @@ from sqlalchemy import select
 from . import excel
 from .education_access import ID_MAX, active_member, bound_student, class_member, identifiers
 from .education_models import Homework, HomeworkSubmission
+from .features import enabled
 from .models import Classroom, Enrollment, Outbox, Student, utcnow
 from .preferences import is_admin
 
@@ -140,13 +141,17 @@ class EducationHomeworkMixin:
             return False
         submission.feedback = data["feedback"]
         submission.reviewer_id = user_id
-        if student.chat_id is not None and student.bale_user_id is not None:
+        if enabled(session, "student_homework") and student.chat_id is not None and student.bale_user_id is not None:
             session.add(Outbox(method="sendMessage", dedupe_key=f"edfeedback:{homework.id}:{student.id}:{secrets.token_hex(12)}",
                                payload={"chat_id": student.chat_id, "text": f"📚 برای تکلیف «{homework.title}» بازخورد ثبت شد."
                                         "\nآن را در بخش «تکالیف من» ببینید."}))
         return True
 
     def student_homework_callback(self, session, chat_id, user_id, state, data):
+        if not self.allow(session, chat_id, ["student_homework"]):
+            if state.data.get("mode", "").startswith("student_homework_"):
+                self.set_state(state)
+            return
         student = bound_student(session, user_id, chat_id)
         if student is None:
             self.say(session, chat_id, "ابتدا با حساب دانش‌آموز وارد شوید.")
@@ -205,6 +210,9 @@ class EducationHomeworkMixin:
         self.education_say(session, chat_id, text, rows + [[("بازگشت", "hw:list:0")]])
 
     def student_homework_message(self, session, chat_id, user_id, state, text):
+        if not self.allow(session, chat_id, ["student_homework"]):
+            self.set_state(state)
+            return
         data = state.data
         student = bound_student(session, user_id, chat_id)
         homework = session.get(Homework, data["homework_id"])
