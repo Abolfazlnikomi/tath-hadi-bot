@@ -372,7 +372,7 @@ class BotTests(unittest.TestCase):
             session.add_all([Enrollment(classroom_id=other.id, student_id=self.student_id),
                              Enrollment(classroom_id=other.id, student_id=extra.id),
                              Enrollment(classroom_id=third.id, student_id=excluded.id)])
-        self.message("0012345678")
+        self.login_student()
         self.callback("sr:new", user=25)
         self.assertIn("مجاز نیست", self.latest_text())
         self.message(REMINDER_BUTTON, user=owner)
@@ -397,7 +397,7 @@ class BotTests(unittest.TestCase):
 
     def test_smart_reminder_photo_size_caption_and_scheduled_delivery(self):
         owner = self.config.admin_id
-        self.message("0012345678")
+        self.login_student()
         self.callback("sr:new")
         self.callback(f"sr:toggle:{self.class_id}:0")
         self.callback("sr:next")
@@ -426,7 +426,7 @@ class BotTests(unittest.TestCase):
 
     def test_smart_reminder_scheduled_cancellation(self):
         owner = self.config.admin_id
-        self.message("0012345678")
+        self.login_student()
         self.callback("sr:new")
         self.callback(f"sr:toggle:{self.class_id}:0")
         self.callback("sr:next")
@@ -510,6 +510,11 @@ class BotTests(unittest.TestCase):
             registration = session.get(MentorRegistration, "0012345678")
             self.assertEqual((registration.user_id, registration.activation_hash), (41, None))
             self.assertIsNone(session.get(Mentor, 42))
+
+    def login_student(self, user=25):
+        self.message("0012345678", user=user)
+        self.message("09111111111", user=user)
+        self.message("09222222222", user=user)
 
     def test_family_phones_and_mentor_coin_permissions_are_class_scoped(self):
         other = self.educational_fixture(permissions=("family", "coins"))
@@ -604,7 +609,7 @@ class BotTests(unittest.TestCase):
 
     def test_education_bulk_attendance_and_admin_referral_queue(self):
         other = self.educational_fixture(permissions=("attendance",))
-        self.message("0012345678")
+        self.login_student()
         self.callback(f"ed:roll:{other}", user=41)
         self.assertIn("مجاز نیست", self.latest_text())
         self.callback(f"ed:roll:{self.class_id}", user=41)
@@ -632,7 +637,7 @@ class BotTests(unittest.TestCase):
 
     def test_education_homework_submission_private_feedback_and_membership(self):
         other = self.educational_fixture(permissions=("homework",))
-        self.message("0012345678")
+        self.login_student()
         with self.sessions.begin() as session:
             student = Student(national_id="0000000000", full_name="دانش‌آموز دیگر", phone="", bale_user_id=26, chat_id=26)
             session.add(student)
@@ -719,7 +724,7 @@ class BotTests(unittest.TestCase):
         return "coins:confirm:" + self.current_nonce()
 
     def test_coins_navigation_award_balance_and_notification(self):
-        self.message("0012345678")
+        self.login_student()
         self.assertIn(COINS_STUDENT_BUTTON, self.button_texts(self.last_payload_for(25)))
         self.message(COINS_STUDENT_BUTTON)
         self.assertIn("شما: 0", self.latest_text())
@@ -813,7 +818,7 @@ class BotTests(unittest.TestCase):
         self.assertEqual(book["ریز امتیازات"]["D2"].value, 15)
 
     def test_coin_notices_do_not_reach_an_unlinked_account(self):
-        self.message("0012345678")
+        self.login_student()
         self.callback(self.coin_preview(self.coin_category()))
         with self.sessions.begin() as session:
             student = session.get(Student, self.student_id)
@@ -828,10 +833,57 @@ class BotTests(unittest.TestCase):
 
     def test_login_persian_digits(self):
         self.message("۰۰۱۲۳۴۵۶۷۸")
+        self.assertIn("شماره تماس پدر", self.latest_text())
+        self.message("123")
+        self.assertIn("شماره تماس پدر", self.latest_text())
+        self.message("۰۹۱۱۱۱۱۱۱۱۱")
+        self.assertIn("شماره تماس مادر", self.latest_text())
+        self.callback("cancel", user=25)
+        self.message("/refresh")
+        self.assertEqual({"remove_keyboard": True}, self.last_payload_for(25)["reply_markup"])
+        self.message("abc")
+        self.assertIn("شماره تماس مادر", self.latest_text())
+        with self.sessions() as session:
+            student = session.get(Student, self.student_id)
+            self.assertIsNone(student.chat_id)
+            self.assertIsNone(student.father_phone)
+            self.assertIsNone(student.mother_phone)
+        self.message("٠٩٢٢٢٢٢٢٢٢٢")
         with self.sessions() as session:
             student = session.get(Student, self.student_id)
             self.assertEqual(student.chat_id, 25)
+            self.assertEqual((student.father_phone, student.mother_phone), ("09111111111", "09222222222"))
+            self.assertEqual(session.get(Conversation, 25).data, {})
         self.assertIn("خوش آمدید", self.latest_text())
+
+    def test_login_phones_appear_in_family_contacts_and_class_roster(self):
+        self.educational_fixture(permissions=("roster",))
+        self.login_student()
+        detail = f"ed:student:{self.class_id}:{self.student_id}"
+        self.callback(detail, user=41)
+        self.assertNotIn("09111111111", self.latest_text())
+        self.callback(f"ed:perm:41:{self.class_id}:4:1")
+        for action in (detail, f"ed:familycontact:{self.class_id}:{self.student_id}"):
+            self.callback(action, user=41)
+            self.assertIn("09111111111", self.latest_text())
+            self.assertIn("09222222222", self.latest_text())
+        self.callback(f"export:students:{self.class_id}")
+        with self.sessions() as session:
+            item = session.scalars(select(Outbox).where(Outbox.method == "sendDocument")).one()
+            content = base64.b64decode(item.payload["_file"]["content"])
+        rows = excel.parse(content, "students", self.class_id)["rows"]
+        self.assertEqual((rows[0]["father_phone"], rows[0]["mother_phone"]), ("09111111111", "09222222222"))
+
+    def test_pending_login_cannot_replace_another_completed_login(self):
+        self.message("0012345678", user=26)
+        self.message("09333333333", user=26)
+        self.login_student()
+        self.message("09444444444", user=26)
+        self.assertIn("قبلاً متصل", self.latest_text())
+        with self.sessions() as session:
+            student = session.get(Student, self.student_id)
+            self.assertEqual((student.bale_user_id, student.father_phone, student.mother_phone),
+                             (25, "09111111111", "09222222222"))
 
     def test_feature_settings_are_admin_only_and_persistent(self):
         self.callback("feature:discounts:0", user=25)
@@ -840,7 +892,7 @@ class BotTests(unittest.TestCase):
         self.callback("feature:discounts:0")
         with self.sessions() as session:
             self.assertEqual(session.get(Setting, "feature:discounts").value, "0")
-        self.message("0012345678")
+        self.login_student()
         with self.sessions() as session:
             item = session.scalars(select(Outbox).where(Outbox.method == "sendMessage").order_by(Outbox.id.desc())).first()
             self.assertNotIn("🎁 تخفیف‌های من", self.button_texts(item.payload))
@@ -971,7 +1023,7 @@ class BotTests(unittest.TestCase):
         self.assertEqual(self.latest_text(), "شناسه عددی حساب شما: 26")
 
     def test_disabling_feature_refreshes_existing_student_keyboard(self):
-        self.message("0012345678")
+        self.login_student()
         self.callback("feature:discounts:0")
         self.assertNotIn("🎁 تخفیف‌های من", self.button_texts(self.last_payload_for(25)))
         self.callback("feature:attendance:0")
@@ -988,7 +1040,7 @@ class BotTests(unittest.TestCase):
         self.assertIn("🎁 تخفیف‌های من", self.button_texts(self.last_payload_for(25)))
 
     def test_rename_records_section_keeps_existing_data_and_refreshes_menu(self):
-        self.message("0012345678")
+        self.login_student()
         with self.sessions.begin() as session:
             apply_import(session, self.pending("discounts"))
         self.message("🎁 نام بخش تخفیف/رکوردها", user=self.config.admin_id)
@@ -1025,7 +1077,7 @@ class BotTests(unittest.TestCase):
         with self.sessions() as session:
             rows = list(session.scalars(select(Discount).order_by(Discount.id)))
             self.assertEqual([(item.code, item.description) for item in rows], [("نمره ریاضی", "۱۹"), ("نمره فیزیک", "۲۰")])
-        self.message("0012345678")
+        self.login_student()
         self.message("🎁 تخفیف‌های من")
         self.assertIn("نمره ریاضی", self.latest_text())
         self.assertIn("نمره فیزیک", self.latest_text())
@@ -1097,7 +1149,7 @@ class BotTests(unittest.TestCase):
         self.assertIn("۱۰ رقم", self.latest_text())
 
     def test_cannot_take_over_account(self):
-        self.message("0012345678")
+        self.login_student()
         self.message("0012345678", user=26)
         self.assertIn("قبلاً متصل", self.latest_text())
 
@@ -1123,13 +1175,13 @@ class BotTests(unittest.TestCase):
             self.assertEqual(session.scalar(select(func.count()).select_from(Attendance)), 1)
 
     def test_unlink_allows_rebinding_with_confirmation(self):
-        self.message("0012345678")
+        self.login_student()
         self.callback(f"unlink:{self.student_id}")
         with self.sessions() as session:
             nonce = session.get(Conversation, self.config.admin_id).data["nonce"]
             self.assertEqual(session.get(Student, self.student_id).chat_id, 25)
         self.callback("confirm:" + nonce)
-        self.message("0012345678", user=26)
+        self.login_student(user=26)
         with self.sessions() as session:
             self.assertEqual(session.get(Student, self.student_id).chat_id, 26)
 
@@ -1185,12 +1237,12 @@ class BotTests(unittest.TestCase):
     def test_contact_setting(self):
         self.message("⚙️ تنظیم راه‌های ارتباطی", user=self.config.admin_id)
         self.message("تماس: 02100000000", user=self.config.admin_id)
-        self.message("0012345678")
+        self.login_student()
         self.message("☎️ راه‌های ارتباطی")
         self.assertEqual(self.latest_text(), "تماس: 02100000000")
 
     def test_attendance_idempotent_and_changes_notify(self):
-        self.message("0012345678")
+        self.login_student()
         with self.sessions.begin() as session:
             self.assertEqual(apply_import(session, self.pending()), 1)
         with self.sessions.begin() as session:
@@ -1209,7 +1261,7 @@ class BotTests(unittest.TestCase):
             self.assertEqual(session.scalar(select(func.count()).select_from(Outbox)), 0)
 
     def test_in_bot_attendance_confirm_and_notify(self):
-        self.message("0012345678")
+        self.login_student()
         self.callback(f"attend:{self.class_id}")
         with self.sessions() as session:
             nonce = session.get(Conversation, self.config.admin_id).data["nonce"]
@@ -1252,7 +1304,7 @@ class BotTests(unittest.TestCase):
             self.assertEqual(session.scalar(select(func.count()).select_from(Attendance)), 0)
 
     def test_student_import_preserves_binding_and_membership(self):
-        self.message("0012345678")
+        self.login_student()
         with self.sessions.begin() as session:
             pending = self.pending("students")
             pending["rows"][0]["name"] = "نام جدید"
@@ -1264,7 +1316,7 @@ class BotTests(unittest.TestCase):
             self.assertEqual(session.scalar(select(func.count()).select_from(Enrollment)), 1)
 
     def test_discount_upsert_and_personal_menu(self):
-        self.message("0012345678")
+        self.login_student()
         with self.sessions.begin() as session:
             apply_import(session, self.pending("discounts"))
         with self.sessions.begin() as session:
@@ -1298,7 +1350,7 @@ class BotTests(unittest.TestCase):
             self.assertEqual(session.get(Conversation, self.config.admin_id).data, {})
 
     def test_broadcast_media_confirm_deduplicated(self):
-        self.message("0012345678")
+        self.login_student()
         self.message("📢 پیام همگانی", user=self.config.admin_id)
         self.message(user=self.config.admin_id, photo=[{"file_id": "photo"}])
         with self.sessions() as session:
@@ -1312,7 +1364,7 @@ class BotTests(unittest.TestCase):
             self.assertEqual(copies[0].payload["chat_id"], 25)
 
     def test_class_broadcast_excludes_other_class(self):
-        self.message("0012345678")
+        self.login_student()
         with self.sessions.begin() as session:
             classroom = Classroom(title="دیگر")
             session.add(classroom)

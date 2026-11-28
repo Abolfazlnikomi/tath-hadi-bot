@@ -34,6 +34,10 @@ def jalali_day(value):
     return jdatetime.date.fromgregorian(date=value).strftime("%Y/%m/%d")
 
 
+def family_phones(student):
+    return f"\nپدر: {student.father_phone or 'ثبت نشده'}\nمادر: {student.mother_phone or 'ثبت نشده'}"
+
+
 def education_date(text):
     fields = excel.normalize(text).split("/")
     result = identifiers(fields, 1600, 12, 31)
@@ -208,10 +212,12 @@ class EducationMixin(EducationAdminMixin, EducationAttendanceMixin, EducationHom
                 self.say(session, chat_id, "دانش‌آموز عضو فعال این کلاس نیست.")
                 return
             contact = "متصل" if student.bale_user_id is not None else "متصل‌نشده"
+            can_view_phones = class_access(session, self.config.admin_id, user_id, classroom_id, "family")
             self.education_say(session, chat_id, f"نام: {student.full_name}\nکلاس: {classroom.title}"
-                               f"\nشناسه داخلی: {student.id}\nحساب بات: {contact}",
+                               f"\nشناسه داخلی: {student.id}\nحساب بات: {contact}"
+                               + (family_phones(student) if can_view_phones else ""),
                                [[("بازگشت", f"ed:roster:{classroom_id}:0")]],
-                               (user_id, classroom_id, feature, student.id))
+                               (user_id, classroom_id, "family" if can_view_phones else feature, student.id))
         elif action in ATTENDANCE_ROUTES:
             self.education_attendance_action(session, chat_id, user_id, state, admin, classroom, action, values)
         elif action in HOMEWORK_ROUTES:
@@ -247,8 +253,7 @@ class EducationMixin(EducationAdminMixin, EducationAttendanceMixin, EducationHom
             if student is None:
                 self.say(session, chat_id, "دانش‌آموز عضو فعال این کلاس نیست.")
                 return
-            self.education_say(session, chat_id, f"اطلاعات تماس خانوادهٔ «{student.full_name}»"
-                               f"\nپدر: {student.father_phone or 'ثبت نشده'}\nمادر: {student.mother_phone or 'ثبت نشده'}",
+            self.education_say(session, chat_id, f"اطلاعات تماس خانوادهٔ «{student.full_name}»" + family_phones(student),
                                [[("ارسال پیام در بله", f"ed:familymsg:{classroom_id}:{student.id}")],
                                 [("بازگشت", f"ed:family:{classroom_id}:0")]],
                                (user_id, classroom_id, "family", student.id))

@@ -27,6 +27,8 @@ from .reminders import SmartRemindersMixin
 from .service import apply_import, get_pending_absences, members, register_absence, validate_import
 
 REFRESH_BUTTON = "🔄 به‌روزرسانی بات"
+STUDENT_LOGIN_PHONES = {"student_login_father": "پدر", "student_login_mother": "مادر"}
+STUDENT_ID_PROMPT = "لطفاً کد ملی ۱۰ رقمی خود را ارسال کنید."
 
 
 def is_refresh(text):
@@ -191,6 +193,9 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
             data = callback.get("data")
             if not isinstance(data, str) or not data:
                 return
+            if not admin and state.data.get("mode") in STUDENT_LOGIN_PHONES:
+                self.student_phone_prompt(session, chat_id, state.data["mode"])
+                return
             if data.startswith("ed:"):
                 self.education_callback(session, chat_id, user_id, state, admin, data)
                 return
@@ -242,6 +247,15 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
         if text == "/id":
             self.say(session, chat_id, f"شناسه عددی حساب شما: {user_id}")
             return
+        if not admin and state.data.get("mode") in STUDENT_LOGIN_PHONES:
+            if text in ("/start", "/cancel", "لغو", "منوی اصلی"):
+                self.set_state(state)
+                self.say(session, chat_id, STUDENT_ID_PROMPT, {"remove_keyboard": True})
+            elif is_refresh(text):
+                self.student_phone_prompt(session, chat_id, state.data["mode"])
+            else:
+                self.student_login_phone(session, chat_id, user_id, state, text)
+            return
         if text in ("/family", "/family_off"):
             self.education_guardian_command(session, chat_id, user_id, text == "/family")
             return
@@ -285,7 +299,7 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
             if not admin and session.scalar(select(Student.id).where(
                 Student.bale_user_id == user_id, Student.chat_id == chat_id, Student.active.is_(True),
             )) is None:
-                self.say(session, chat_id, "لطفاً کد ملی ۱۰ رقمی خود را ارسال کنید.", {"remove_keyboard": True})
+                self.say(session, chat_id, STUDENT_ID_PROMPT, {"remove_keyboard": True})
                 return
             self.say(session, chat_id, "✅ منوی شما به‌روز شد.", self.menu(session, admin, user_id))
             return
@@ -304,7 +318,7 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
                 elif (guardian := session.get(GuardianAccount, user_id)) is not None and guardian.chat_id == chat_id:
                     self.education_guardian_command(session, chat_id, user_id, True)
                 else:
-                    self.say(session, chat_id, "لطفاً کد ملی ۱۰ رقمی خود را ارسال کنید.", {"remove_keyboard": True})
+                    self.say(session, chat_id, STUDENT_ID_PROMPT, {"remove_keyboard": True})
             return
         if state.data.get("mode", "").startswith("education_"):
             self.education_message(session, chat_id, user_id, state, admin, text)
@@ -334,7 +348,10 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
         action = parts[0]
         if action == "cancel":
             self.set_state(state)
-            self.home(session, chat_id, False)
+            if bound_student(session, user_id, chat_id) is not None:
+                self.home(session, chat_id, False, user_id)
+            else:
+                self.say(session, chat_id, STUDENT_ID_PROMPT, {"remove_keyboard": True})
             return
         if action == "absence_cls" and len(parts) == 2 and parts[1].isdigit():
             classroom_id = int(parts[1])
@@ -387,6 +404,48 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
                     self.menu(session, False, user_id)
                 )
 
+    def student_phone_prompt(self, session, chat_id, mode, error=None):
+        prompt = f"لطفاً شماره تماس {STUDENT_LOGIN_PHONES[mode]} را ارسال کنید."
+        self.say(session, chat_id, f"{error}\n{prompt}" if error else prompt, {"remove_keyboard": True})
+
+    def student_login_phone(self, session, chat_id, user_id, state, text):
+        pending = state.data
+        mode = pending["mode"]
+        if pending["chat_id"] != chat_id:
+            return
+        try:
+            phone = excel.phone_number(excel.normalize(text))
+        except ValueError as error:
+            self.student_phone_prompt(session, chat_id, mode, str(error))
+            return
+        if mode == "student_login_father":
+            self.set_state(state, **{**pending, "mode": "student_login_mother", "father_phone": phone})
+            self.student_phone_prompt(session, chat_id, "student_login_mother")
+            return
+
+        student = session.scalar(select(Student).where(
+            Student.id == pending["student_id"], Student.active.is_(True),
+        ).with_for_update())
+        existing = session.scalar(select(Student.id).where(
+            (Student.bale_user_id == user_id) | (Student.chat_id == chat_id),
+        ).limit(1))
+        self.set_state(state)
+        if student is None:
+            self.say(session, chat_id, "اطلاعات دانش‌آموز یافت نشد؛ دوباره ورود را شروع کنید.")
+            return
+        if student.bale_user_id is not None or student.chat_id is not None or existing is not None:
+            self.say(session, chat_id, "این کد ملی یا حساب قبلاً متصل شده است؛ لطفاً با مدیریت تماس بگیرید.")
+            return
+        student.father_phone = pending["father_phone"]
+        student.mother_phone = phone
+        student.bale_user_id = user_id
+        student.chat_id = chat_id
+        throttle = session.get(LoginThrottle, user_id)
+        if throttle is not None:
+            session.delete(throttle)
+        self.audit(session, user_id, "student_login", student_id=student.id)
+        self.say(session, chat_id, f"{student.full_name} عزیز، خوش آمدید.", self.menu(session, user_id=user_id))
+
     def student_message(self, session, chat_id, user_id, state, text):
         student = session.scalar(select(Student).where(Student.bale_user_id == user_id, Student.active.is_(True)))
         if student is None:
@@ -410,15 +469,14 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
             if student is None:
                 self.say(session, chat_id, "کد ملی وارد شده در سامانه موجود نیست؛ لطفاً با مدیریت تماس بگیرید.")
                 return
-            existing = session.scalar(select(Student).where(Student.bale_user_id == user_id))
-            if student.bale_user_id not in (None, user_id) or existing not in (None, student):
+            existing = session.scalar(select(Student.id).where(
+                (Student.bale_user_id == user_id) | (Student.chat_id == chat_id),
+            ).limit(1))
+            if student.bale_user_id is not None or student.chat_id is not None or existing is not None:
                 self.say(session, chat_id, "این کد ملی یا حساب قبلاً متصل شده است؛ لطفاً با مدیریت تماس بگیرید.")
                 return
-            student.bale_user_id = user_id
-            student.chat_id = chat_id
-            session.delete(throttle)
-            self.audit(session, user_id, "student_login", student_id=student.id)
-            self.say(session, chat_id, f"{student.full_name} عزیز، خوش آمدید.", self.menu(session))
+            self.set_state(state, mode="student_login_father", student_id=student.id, chat_id=chat_id)
+            self.student_phone_prompt(session, chat_id, "student_login_father")
             return
 
         if text == COINS_STUDENT_BUTTON:
@@ -1139,10 +1197,12 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
                     if not discounts:
                         rows.append((student.national_id, student.full_name, "", ""))
         content = excel.workbook(kind, rows, classroom_id, current_date.isoformat() if kind == "attendance" else None)
+        optional_phones = "\nپر کردن شماره تماس پدر و مادر اختیاری است." if kind == "students" else ""
         self.queue(session, "sendDocument", {
             "chat_id": chat_id,
             "caption": (f"بخش: {records_title(session)}\n" if kind == "discounts" else "")
-                       + f"کلاس {classroom_id} | {jalali}\nعنوان ستون‌ها و شیت مخفی را تغییر ندهید. کد ملی و شماره تماس را به صورت Text نگه دارید.",
+                       + f"کلاس {classroom_id} | {jalali}\nعنوان ستون‌ها و شیت مخفی را تغییر ندهید. کد ملی و شماره تماس را به صورت Text نگه دارید."
+                       + optional_phones,
             "_file": {"name": f"{kind}-{classroom_id}-{current_date.isoformat()}.xlsx",
                       "content": base64.b64encode(content).decode("ascii")},
         })
