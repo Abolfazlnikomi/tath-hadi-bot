@@ -427,11 +427,35 @@ class BotTests(unittest.TestCase):
         self.callback(self.coin_preview(self.coin_category()))
         with self.sessions() as session:
             award_id = session.scalars(select(CoinAward.id)).one()
+
+        def button_data(label):
+            rows = self.last_payload_for(owner)["reply_markup"]["inline_keyboard"]
+            return next(button["callback_data"] for row in rows for button in row if button["text"] == label)
+
         self.callback(f"coins:adjust:{self.class_id}:{award_id}")
-        rows = self.last_payload_for(owner)["reply_markup"]["inline_keyboard"]
-        self.callback(next(button["callback_data"] for row in rows for button in row
-                           if button["text"] == "ویرایش دستی مقدار"))
+        self.callback(button_data("ویرایش دستی مقدار"))
+        self.message("۱۸", user=owner)
+        cancelled = button_data("✅ تأیید امتیاز ویرایش‌شده")
+        self.callback(button_data("لغو"))
+        self.callback(cancelled)
+        with self.sessions() as session:
+            self.assertEqual(session.get(CoinAward, award_id).amount, 15)
+
+        self.callback(f"coins:adjust:{self.class_id}:{award_id}")
+        self.callback(button_data("ویرایش دستی مقدار"))
         self.message("۲۰", user=owner)
+        self.assertIn("مقدار جدید: +20 سکه", self.latest_text())
+        with self.sessions() as session:
+            self.assertEqual(session.get(CoinAward, award_id).amount, 15)
+        confirm = button_data("✅ تأیید امتیاز ویرایش‌شده")
+        self.callback(confirm)
+        self.assertIn("امتیاز ویرایش‌شده تأیید شد", self.latest_text())
+        self.callback(confirm)
+        with self.sessions() as session:
+            self.assertEqual(session.get(CoinAward, award_id).amount, 20)
+            self.assertEqual(session.scalar(select(func.count()).select_from(Audit).where(
+                Audit.action == "coin_award_adjust",
+            )), 1)
         self.callback(f"coins:deduct:{self.class_id}:{self.student_id}")
         self.message("۷\nتمرین تحویل نشد", user=owner)
         self.confirm_education(prefix="coins")

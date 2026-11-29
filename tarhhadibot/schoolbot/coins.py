@@ -241,7 +241,8 @@ class CoinsMixin:
         _, action, *args = data.split(":")
         admin = is_admin(session, user_id, self.config.admin_id)
         if not admin and action not in ("class", "categories", "students", "preview", "confirm", "negative", "custom", "deduct",
-                                        "history", "personal", "records", "adjust", "editaward", "revoke", "confirmrevoke"):
+                                        "history", "personal", "records", "adjust", "editaward", "revoke",
+                                        "confirmrevoke", "confirmadjust"):
             self.say(session, chat_id, "دسترسی مجاز نیست.")
             return
         if action == "confirm":
@@ -251,6 +252,10 @@ class CoinsMixin:
         if action == "confirmrevoke":
             if len(args) == 1:
                 self._coins_confirm_revoke(session, chat_id, user_id, state, args[0])
+            return
+        if action == "confirmadjust":
+            if len(args) == 1:
+                self._coins_confirm_adjust(session, chat_id, user_id, state, args[0])
             return
         if action == "menu" and not args:
             self.coins_menu(session, chat_id, state)
@@ -467,28 +472,51 @@ class CoinsMixin:
                 or len(reason) > 600 or excel.INVALID_XLSX_TEXT.search(reason)):
             self.say(session, chat_id, "تعداد معتبر و در صورت نیاز توضیح حداکثر ۶۰۰ نویسه بفرستید.")
             return
-        if data["award_id"] is not None:
-            award = session.get(CoinAward, data["award_id"], with_for_update=True)
-            if award is None or (award.classroom_id, award.student_id) != (room_id, student_id):
-                self.set_state(state)
-                return
-            if award.revoked:
-                self.set_state(state)
-                self.say(session, chat_id, "این امتیاز قبلاً پس گرفته شده و قابل ویرایش نیست.")
-                return
-            previous = award.amount
-        else:
+        if data["award_id"] is None:
             self.coin_award_preview(session, chat_id, state, {"classroom_id": room_id, "student_id": student_id,
                                     "category_id": None, "negative": True, "amount": int(amount), "reason": reason or None})
             return
-        award.amount = int(amount)
-        if reason:
-            award.reason = reason
-        session.flush()
-        self.audit(session, user_id, "coin_award_adjust", award_id=award.id, previous_amount=previous, amount=award.amount)
+        award = session.get(CoinAward, data["award_id"])
+        if award is None or (award.classroom_id, award.student_id) != (room_id, student_id) or award.revoked:
+            self.set_state(state)
+            self.say(session, chat_id, "این ثبت دیگر قابل ویرایش نیست.")
+            return
+        nonce = secrets.token_hex(8)
+        new_amount = int(amount)
+        new_reason = reason or award.reason
+        self.set_state(state, **{**data, "nonce": nonce, "amount": new_amount, "reason": new_reason,
+                                "previous_amount": award.amount, "previous_reason": award.reason})
+        sign = "−" if award.negative else "+"
+        self.say(session, chat_id,
+                 f"ویرایش ثبت شمارهٔ {award.id} | {award.category_title}"
+                 f"\nمقدار فعلی: {sign}{award.amount:,} سکه\nمقدار جدید: {sign}{new_amount:,} سکه"
+                 + (f"\nتوضیح: {new_reason}" if new_reason else ""),
+                 _keyboard([[("✅ تأیید امتیاز ویرایش‌شده", f"coins:confirmadjust:{nonce}"),
+                             ("لغو", f"coins:adjust:{room_id}:{award.id}")]]))
+
+    def _coins_confirm_adjust(self, session, chat_id, user_id, state, nonce):
+        pending = state.data
+        if pending.get("mode") != "coins_adjust" or pending.get("nonce") != nonce:
+            self.say(session, chat_id, "درخواست معتبر نیست یا قبلاً پردازش شده است.")
+            return
         self.set_state(state)
-        self.say(session, chat_id, "✅ امتیاز ثبت شد و موجودی به‌روز شد.",
-                 _keyboard([[("امتیازات کلاس", f"coins:class:{room_id}")]]))
+        room_id, student_id = pending["classroom_id"], pending["student_id"]
+        if not class_access(session, self.config.admin_id, user_id, room_id, "coins"):
+            self.say(session, chat_id, "مجوز ویرایش امتیاز برای این کلاس ندارید.")
+            return
+        award = session.get(CoinAward, pending["award_id"], with_for_update=True)
+        back = _keyboard([[("بازگشت به امتیازهای دانش‌آموز", f"coins:records:{room_id}:{student_id}:0")]])
+        if award is None or (award.classroom_id, award.student_id) != (room_id, student_id) or award.revoked:
+            self.say(session, chat_id, "این ثبت دیگر قابل ویرایش نیست.", back)
+            return
+        if (award.amount, award.reason) != (pending["previous_amount"], pending["previous_reason"]):
+            self.say(session, chat_id, "این ثبت تغییر کرده است. برای ویرایش، دوباره آن را انتخاب کنید.", back)
+            return
+        award.amount = pending["amount"]
+        award.reason = pending["reason"]
+        self.audit(session, user_id, "coin_award_adjust", award_id=award.id,
+                   previous_amount=pending["previous_amount"], amount=award.amount)
+        self.say(session, chat_id, "✅ امتیاز ویرایش‌شده تأیید شد و موجودی به‌روز شد.", back)
 
     def _coins_confirm_revoke(self, session, chat_id, user_id, state, nonce):
         pending = state.data
