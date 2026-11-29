@@ -5,7 +5,7 @@ from sqlalchemy import delete, or_, select, update
 
 from . import excel
 from .consultation_models import Consultation, ConsultationBooking, ConsultationFamilyClaim
-from .education_models import AbsenceFollowup, FamilyMessage, GuardianLink, HomeworkSubmission
+from .education_models import AbsenceFollowup, FamilyMessage, GuardianLink, HomeworkSubmission, StudentObservation
 from .models import (
     AbsenceRequest, Attendance, Audit, Classroom, CoinAward, Conversation, Discount, Enrollment, GlobalDiscount,
     Inbox, LoginThrottle, MeetingInvite, Outbox, Student, utcnow,
@@ -95,12 +95,12 @@ def purge_student(session, student):
         Outbox.method == "sendDocument", Outbox.status.in_(("pending", "failed")),
         or_(*(filename.startswith(prefix) for prefix in (
             "students-", "attendance-", "discounts-", "coins-", "absence_requests_",
-            "meeting-", "parent-meeting-", "consultation-",
+            "meeting-", "parent-meeting-", "consultation-", "observations-", "weekly-absences-",
         ))),
     ).values(status="expired", payload={}))
     session.execute(delete(AbsenceFollowup).where(AbsenceFollowup.attendance_id.in_(attendance_ids)))
     for model in (Attendance, Discount, GlobalDiscount, AbsenceRequest, CoinAward, MeetingInvite, HomeworkSubmission,
-                  FamilyMessage, GuardianLink, Enrollment):
+                  FamilyMessage, GuardianLink, Enrollment, StudentObservation):
         session.execute(delete(model).where(model.student_id == student_id))
     session.execute(delete(Audit).where(Audit.details["student_id"].as_integer() == student_id))
     if user_id is not None:
@@ -192,7 +192,7 @@ def apply_import(session, pending):
                 student.full_name = row["name"]
             if "phone" in row:
                 student.phone = row["phone"] or ""
-            for key in ("father_phone", "mother_phone"):
+            for key in ("father_phone", "mother_phone", "grade", "school"):
                 if key in row:
                     setattr(student, key, row[key])
             if session.get(Enrollment, (classroom_id, student.id)) is None:

@@ -12,7 +12,7 @@ from .features import enabled
 from .meetings import keyboard, parse_start, utc
 from .models import Base, Classroom, Enrollment, Outbox, Student, utcnow
 from .parent_meeting_models import MentorMeeting, ParentMeeting, ParentMeetingClass
-from .parent_meetings import audience_filter, detail, local_time, time_prompt
+from .parent_meetings import audience_filter, detail, local_time, parent_response_row, time_prompt
 from .preferences import is_admin
 
 
@@ -233,7 +233,7 @@ class SmartRemindersMixin:
                 self.say(session, chat_id, "زمان ارسال باید قبل از شروع جلسه باشد.")
                 return None
             body = "🔔 یادآوری جلسهٔ والدین\n\n" + detail(session, meeting, include_classrooms=False)
-            markup = keyboard([[("مشاهده جلسه", f"pf:view:{meeting.id}")]])
+            markup = keyboard([[("مشاهده جلسه", f"pf:view:{meeting.id}")], parent_response_row(meeting, "new")])
         if draft["body"] and not (markup and draft["body"] == "-"):
             body += "\n\n" + draft["body"]
         if draft.get("photo_id") and len(body.encode("utf-16-le")) // 2 > PHOTO_CAPTION_LIMIT:

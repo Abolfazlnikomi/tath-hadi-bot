@@ -15,10 +15,10 @@ from schoolbot.bot import REFRESH_BUTTON
 from schoolbot.config import Config
 from schoolbot.consultation_models import Consultation, ConsultationBooking, ConsultationFamilyClaim, ConsultationSlot
 from schoolbot.consultations import parse_consultation_slots
-from schoolbot.education_access import MENTOR_ADMIN, MENTOR_PANEL, PERMISSIONS
+from schoolbot.education_access import ATTENDANCE_STAFF_BUTTON, MENTOR_ADMIN, MENTOR_PANEL, PERMISSIONS
 from schoolbot.education_models import (
     AbsenceFollowup, FamilyMessage, GuardianAccount, GuardianLink, Homework, HomeworkSubmission, Mentor, MentorClass,
-    MentorRegistration, SessionReport,
+    MentorRegistration, SessionReport, StudentObservation,
 )
 from schoolbot.features import COINS_ADMIN_BUTTON, COINS_STUDENT_BUTTON, CONSULTATION_BUTTON, DISCOUNTS_ADMIN_BUTTON, REMINDER_BUTTON
 from schoolbot.features import HOMEWORK_BUTTON, MY_CLASSES_BUTTON
@@ -361,6 +361,125 @@ class BotTests(unittest.TestCase):
                                     permissions=sum(PERMISSIONS[key][0] for key in permissions)))
             return other.id
 
+    def test_attendance_staff_gets_only_assigned_attendance_and_read_only_contacts(self):
+        owner = self.config.admin_id
+        self.login_student()
+        self.callback("ed:addattendance")
+        self.message("مسئول نمونه\n51", user=owner)
+        self.confirm_education()
+        self.callback(f"ed:mclass:51:{self.class_id}")
+        self.confirm_education()
+        for flag in ("attendance", "family", "behavior"):
+            index = list(PERMISSIONS).index(flag)
+            self.callback(f"ed:perm:51:{self.class_id}:{index}:1")
+        self.message("/start", user=51)
+        buttons = self.button_texts(self.last_payload_for(51))
+        self.assertIn(ATTENDANCE_STAFF_BUTTON, buttons)
+        self.assertNotIn(MENTOR_PANEL, buttons)
+        self.callback(f"ed:attendancecontact:{self.class_id}:{self.student_id}", user=51)
+        self.assertIn("09111111111", self.latest_text())
+        self.assertNotIn("ارسال پیام در بله", self.button_texts(self.last_payload_for(51)))
+        self.callback(f"ed:familymsg:{self.class_id}:{self.student_id}", user=51)
+        self.assertIn("مجاز نیست", self.latest_text())
+        self.message(CONSULTATION_BUTTON, user=51)
+        self.assertIn("فقط به پنل حضور و غیاب", self.latest_text())
+        self.callback("feature:attendance_staff:0")
+        self.callback(f"ed:attendancecontact:{self.class_id}:{self.student_id}", user=51)
+        self.assertNotIn("09111111111", self.latest_text())
+
+    def test_student_observations_and_previous_week_exports(self):
+        from schoolbot.education_records import previous_week
+
+        self.educational_fixture(permissions=("attendance", "early", "behavior"))
+        for kind, body in (("behavior", "همکاری با همکلاسی"), ("early", "ویزیت پزشکی")):
+            self.callback(f"ed:{kind}add:{self.class_id}:{self.student_id}", user=41)
+            self.message(body, user=41)
+            self.confirm_education(41)
+            self.callback(f"ed:{kind}view:{self.class_id}:{self.student_id}:0", user=41)
+            self.assertIn(body, self.latest_text())
+            self.callback(f"ed:{kind}export:{self.class_id}", user=41)
+            with self.sessions() as session:
+                item = session.scalars(select(Outbox).where(Outbox.method == "sendDocument").order_by(Outbox.id.desc())).first()
+                content = base64.b64decode(item.payload["_file"]["content"])
+            book = load_workbook(BytesIO(content))
+            self.assertEqual(book.active["E2"].value, body)
+            book.close()
+        today = excel.today()[0]
+        with self.sessions.begin() as session:
+            self.assertEqual(len(session.scalars(select(StudentObservation)).all()), 2)
+            for day, label in ((previous_week(today)[0], "در محدوده"), (today, "خارج محدوده")):
+                session.add(Attendance(classroom_id=self.class_id, student_id=self.student_id, session_date=day,
+                                       jalali_date=label, status="غایب"))
+        self.callback("ed:weekall:0")
+        self.assertIn("در محدوده", self.latest_text())
+        self.assertNotIn("خارج محدوده", self.latest_text())
+        self.callback("ed:weekallxlsx")
+        with self.sessions() as session:
+            item = session.scalars(select(Outbox).where(Outbox.dedupe_key.startswith("edweekly:"))).one()
+            book = load_workbook(BytesIO(base64.b64decode(item.payload["_file"]["content"])))
+            self.assertEqual(book.active.max_row, 2)
+            self.assertEqual(book.active["D2"].value, "در محدوده")
+            book.close()
+
+    def test_coin_deduction_edit_media_and_report_colors(self):
+        owner = self.config.admin_id
+        self.login_student()
+        self.callback(self.coin_preview(self.coin_category()))
+        with self.sessions() as session:
+            award_id = session.scalars(select(CoinAward.id)).one()
+        self.callback(f"coins:adjust:{self.class_id}:{award_id}")
+        self.message("۲۰", user=owner)
+        self.callback(f"coins:deduct:{self.class_id}:{self.student_id}")
+        self.message("۷\nتمرین تحویل نشد", user=owner)
+        self.callback("coins:media")
+        self.message(user=owner, sticker={"file_id": "test-sticker"})
+        self.message(COINS_STUDENT_BUTTON)
+        self.assertIn("موجودی: 13", self.latest_text())
+        self.assertIn("تمرین تحویل نشد", self.latest_text())
+        with self.sessions() as session:
+            media = session.scalars(select(Outbox).where(Outbox.method == "sendSticker")).one()
+            self.assertEqual(media.payload, {"chat_id": 25, "sticker": "test-sticker"})
+        self.callback(f"coins:report:{self.class_id}")
+        with self.sessions() as session:
+            item = session.scalars(select(Outbox).where(Outbox.method == "sendDocument")).one()
+            book = load_workbook(BytesIO(base64.b64decode(item.payload["_file"]["content"])))
+            sheet = book["ریز امتیازات"]
+            self.assertEqual((sheet["D2"].value, sheet["D3"].value), (-7, 20))
+            self.assertEqual((sheet["D2"].fill.fgColor.rgb[-6:], sheet["D3"].fill.fgColor.rgb[-6:]), ("FFC7CE", "FFE699"))
+            book.close()
+
+    def test_consultation_manual_notice_targets_selected_linked_families(self):
+        owner = self.config.admin_id
+        self.educational_fixture(permissions=("consultation",))
+        with self.sessions.begin() as session:
+            other = Student(national_id="0012345679", full_name="دانش‌آموز دوم", phone="")
+            session.add_all([other, GuardianAccount(user_id=51, chat_id=51), GuardianAccount(user_id=52, chat_id=52)])
+            session.flush()
+            session.add_all([Enrollment(classroom_id=self.class_id, student_id=other.id),
+                             GuardianLink(student_id=self.student_id, guardian_id=51),
+                             GuardianLink(student_id=other.id, guardian_id=52)])
+        self.callback(f"cs:message:{self.class_id}", user=41)
+        self.message("زمان مشاوره را هماهنگ کنید.", user=41)
+        self.callback(f"cs:noticepick:{self.current_nonce(41)}", user=41)
+        self.message("۰۰۱۲۳۴۵۶۷۸", user=41)
+        confirm = f"cs:noticesend:{self.current_nonce(41)}"
+        self.callback(confirm, user=41)
+        self.callback(confirm, user=41)
+        while self.runner.deliver_one():
+            pass
+        self.assertEqual([payload["chat_id"] for method, payload in self.api.calls if method == "sendMessage"
+                          and payload.get("text") == "مشاوره\n\nزمان مشاوره را هماهنگ کنید."], [51])
+        self.callback("cs:message:0", user=41)
+        self.assertIn("فقط برای مدیریت", self.latest_text())
+        self.callback("cs:message:0", user=owner)
+        self.message("مشاوره همگانی", user=owner)
+        self.callback(f"cs:noticeall:{self.current_nonce()}")
+        self.callback(f"cs:noticesend:{self.current_nonce()}")
+        while self.runner.deliver_one():
+            pass
+        self.assertEqual(sorted(payload["chat_id"] for method, payload in self.api.calls if method == "sendMessage"
+                                and payload.get("text") == "مشاوره\n\nمشاوره همگانی"), [51, 52])
+
     def test_smart_reminder_multiple_classes_deduplicates_and_requires_admin(self):
         owner = self.config.admin_id
         with self.sessions.begin() as session:
@@ -517,6 +636,8 @@ class BotTests(unittest.TestCase):
         self.message("0012345678", user=user)
         self.message("09111111111", user=user)
         self.message("09222222222", user=user)
+        self.message("هفتم", user=user)
+        self.message("مدرسه هدایت", user=user)
 
     def test_family_phones_and_mentor_coin_permissions_are_class_scoped(self):
         other = self.educational_fixture(permissions=("family", "coins"))
@@ -609,7 +730,7 @@ class BotTests(unittest.TestCase):
             report = session.scalars(select(SessionReport).where(SessionReport.classroom_id == self.class_id)).one()
             self.assertEqual((report.actor_id, report.topic, report.presence), (41, "درس اول", "همه حاضر"))
 
-    def test_education_bulk_attendance_and_admin_referral_queue(self):
+    def test_education_bulk_attendance_and_absence_reason(self):
         other = self.educational_fixture(permissions=("attendance",))
         self.login_student()
         self.callback(f"ed:roll:{other}", user=41)
@@ -637,20 +758,20 @@ class BotTests(unittest.TestCase):
             attendance_id = attendance.id
         self.assertIn("غایب", self.last_payload_for(25)["text"])
         self.callback(f"ed:followup:{self.class_id}:{attendance_id}", user=41)
-        self.message("نامشخص\nارجاع", user=41)
+        self.message("بیماری", user=41)
         self.confirm_education(41)
         self.callback(f"ed:resolve:{self.class_id}:{attendance_id}", user=41)
         self.assertIn("فقط برای ادمین", self.latest_text())
-        self.callback("ed:referralqueue:0")
-        self.assertTrue(any("ریاضی" in label for label in self.button_texts(self.last_payload_for(self.config.admin_id))))
-        self.callback(f"ed:resolve:{self.class_id}:{attendance_id}")
-        self.confirm_education()
         with self.sessions() as session:
-            self.assertTrue(session.get(AbsenceFollowup, attendance_id).resolved)
+            followup = session.get(AbsenceFollowup, attendance_id)
+            self.assertEqual(followup.reason, "بیماری")
+            self.assertFalse(followup.referred)
 
     def test_education_can_correct_saved_attendance_by_date(self):
         self.educational_fixture(permissions=("attendance",))
-        past = excel.today()[0] - timedelta(days=1)
+        from schoolbot.education_records import previous_week
+
+        past = previous_week(excel.today()[0])[0]
         with self.sessions.begin() as session:
             session.add(Attendance(classroom_id=self.class_id, student_id=self.student_id,
                                    session_date=past, jalali_date="1405/01/01", status="غایب"))
@@ -767,7 +888,7 @@ class BotTests(unittest.TestCase):
         self.login_student()
         self.assertIn(COINS_STUDENT_BUTTON, self.button_texts(self.last_payload_for(25)))
         self.message(COINS_STUDENT_BUTTON)
-        self.assertIn("شما: 0", self.latest_text())
+        self.assertIn("موجودی: 0", self.latest_text())
         self.message(COINS_ADMIN_BUTTON, user=self.config.admin_id)
 
         def click(label):
@@ -792,7 +913,7 @@ class BotTests(unittest.TestCase):
         notice = self.last_payload_for(25)
         self.assertIn("برای شما 15 سکه", notice["text"])
         self.message(COINS_STUDENT_BUTTON)
-        self.assertIn("شما: 15", self.latest_text())
+        self.assertIn("موجودی: 15", self.latest_text())
         self.assertIn("فعالیت کلاسی | ریاضی", self.latest_text())
         with self.sessions() as session:
             award = session.scalars(select(CoinAward)).one()
@@ -873,26 +994,31 @@ class BotTests(unittest.TestCase):
 
     def test_login_persian_digits(self):
         self.message("۰۰۱۲۳۴۵۶۷۸")
-        self.assertIn("شماره تماس پدر", self.latest_text())
+        self.assertIn("شماره تماس فعال پدر", self.latest_text())
         self.message("123")
-        self.assertIn("شماره تماس پدر", self.latest_text())
+        self.assertIn("شماره تماس فعال پدر", self.latest_text())
         self.message("۰۹۱۱۱۱۱۱۱۱۱")
-        self.assertIn("شماره تماس مادر", self.latest_text())
+        self.assertIn("شماره تماس فعال مادر", self.latest_text())
         self.callback("cancel", user=25)
         self.message("/refresh")
         self.assertEqual({"remove_keyboard": True}, self.last_payload_for(25)["reply_markup"])
         self.message("abc")
-        self.assertIn("شماره تماس مادر", self.latest_text())
+        self.assertIn("شماره تماس فعال مادر", self.latest_text())
         with self.sessions() as session:
             student = session.get(Student, self.student_id)
             self.assertIsNone(student.chat_id)
             self.assertIsNone(student.father_phone)
             self.assertIsNone(student.mother_phone)
         self.message("٠٩٢٢٢٢٢٢٢٢٢")
+        self.assertIn("پایهٔ تحصیلی", self.latest_text())
+        self.message("هفتم")
+        self.assertIn("نام مدرسه", self.latest_text())
+        self.message("مدرسه هدایت")
         with self.sessions() as session:
             student = session.get(Student, self.student_id)
             self.assertEqual(student.chat_id, 25)
             self.assertEqual((student.father_phone, student.mother_phone), ("09111111111", "09222222222"))
+            self.assertEqual((student.grade, student.school), ("هفتم", "مدرسه هدایت"))
             self.assertEqual(session.get(Conversation, 25).data, {})
         self.assertIn("خوش آمدید", self.latest_text())
 
@@ -913,12 +1039,15 @@ class BotTests(unittest.TestCase):
             content = base64.b64decode(item.payload["_file"]["content"])
         rows = excel.parse(content, "students", self.class_id)["rows"]
         self.assertEqual((rows[0]["father_phone"], rows[0]["mother_phone"]), ("09111111111", "09222222222"))
+        self.assertEqual((rows[0]["grade"], rows[0]["school"]), ("هفتم", "مدرسه هدایت"))
 
     def test_pending_login_cannot_replace_another_completed_login(self):
         self.message("0012345678", user=26)
         self.message("09333333333", user=26)
         self.login_student()
         self.message("09444444444", user=26)
+        self.message("نهم", user=26)
+        self.message("مدرسه دیگر", user=26)
         self.assertIn("قبلاً متصل", self.latest_text())
         with self.sessions() as session:
             student = session.get(Student, self.student_id)
@@ -1070,7 +1199,7 @@ class BotTests(unittest.TestCase):
         self.callback("feature:contacts:0")
         self.assertIn(COINS_STUDENT_BUTTON, self.button_texts(self.last_payload_for(25)))
         self.callback("feature:coins:0")
-        remaining = ["🏫 کلاس‌های من", "📝 ثبت عدم حضور", HOMEWORK_BUTTON, CONSULTATION_BUTTON,
+        remaining = [MY_CLASSES_BUTTON, "📝 ثبت عدم حضور", HOMEWORK_BUTTON, CONSULTATION_BUTTON,
                      "📅 جلسات من", REFRESH_BUTTON]
         self.assertEqual(self.button_texts(self.last_payload_for(25)), remaining)
         self.message("🎁 تخفیف‌های من")
@@ -1288,7 +1417,7 @@ class BotTests(unittest.TestCase):
         self.callback(f"toggle:{self.student_id}")
         self.callback("confirm:" + self.current_nonce())
         self.message("/start")
-        self.assertIn("🏫 کلاس‌های من", self.button_texts(self.last_payload_for(25)))
+        self.assertIn(MY_CLASSES_BUTTON, self.button_texts(self.last_payload_for(25)))
 
     def test_only_admin_can_permanently_delete_student_and_related_records(self):
         if self.engine.dialect.name == "sqlite":

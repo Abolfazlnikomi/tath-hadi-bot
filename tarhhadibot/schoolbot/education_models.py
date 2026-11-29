@@ -11,6 +11,7 @@ class Mentor(Base):
     user_id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=False)
     name: Mapped[str] = mapped_column(String(100))
     active: Mapped[bool] = mapped_column(Boolean, default=True)
+    attendance_only: Mapped[bool] = mapped_column(Boolean, default=False)
 
 
 class MentorClass(Base):
@@ -48,6 +49,17 @@ class AbsenceFollowup(Base):
     actor_id: Mapped[int] = mapped_column(BigInteger)
     referred: Mapped[bool] = mapped_column(Boolean, default=False)
     resolved: Mapped[bool] = mapped_column(Boolean, default=False)
+
+
+class StudentObservation(Base):
+    __tablename__ = "education_student_observations"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    classroom_id: Mapped[int] = mapped_column(ForeignKey("classrooms.id"), index=True)
+    student_id: Mapped[int] = mapped_column(ForeignKey("students.id"), index=True)
+    actor_id: Mapped[int] = mapped_column(BigInteger)
+    kind: Mapped[str] = mapped_column(String(12))
+    day: Mapped[date] = mapped_column(Date)
+    body: Mapped[str] = mapped_column(String(600))
 
 
 class Homework(Base):

@@ -125,6 +125,27 @@ def valid_consultation_delivery(session, message, owner_id):
             and class_access(session, owner_id, int(actor_id), consultation.classroom_id, "consultation"))
 
 
+def consultation_guardians(classroom_id=None):
+    query = select(GuardianAccount.user_id, GuardianAccount.chat_id, Student.id).join(
+        GuardianLink, GuardianLink.guardian_id == GuardianAccount.user_id,
+    ).join(Student, Student.id == GuardianLink.student_id).where(
+        GuardianAccount.chat_id.is_not(None), Student.active.is_(True),
+    )
+    return query if classroom_id is None else query.join(Enrollment).where(Enrollment.classroom_id == classroom_id)
+
+
+def valid_consultation_notice(session, message, owner_id):
+    _, actor, room, guardian, student, _ = message.dedupe_key.split(":")
+    actor, room, guardian, student = map(int, (actor, room, guardian, student))
+    if not enabled(session, "consultations") or not (
+        class_access(session, owner_id, actor, room, "consultation") if room else is_admin(session, actor, owner_id)
+    ):
+        return False
+    return session.execute(consultation_guardians(room or None).where(
+        GuardianAccount.user_id == guardian, GuardianAccount.chat_id == message.payload.get("chat_id"), Student.id == student,
+    ).limit(1)).first() is not None
+
+
 class ConsultationsMixin:
     def consultation_staff(self, session, chat_id, user_id, state, data):
         if not self.allow(session, chat_id, ["consultations"]):
@@ -136,7 +157,8 @@ class ConsultationsMixin:
             self.set_state(state)
             self.education_page(session, chat_id, select(Classroom).order_by(Classroom.title, Classroom.id),
                                 values[0], "cs:classes", "برای مدیریت مشاوره، کلاس را انتخاب کنید.",
-                                lambda room: (room.title, f"cs:list:{room.id}:0"))
+                                lambda room: (room.title, f"cs:list:{room.id}:0"),
+                                [("ارسال پیام مشاوره به همهٔ خانواده‌ها", "cs:message:0")])
             return
         if action == "list" and (values := identifiers(args, ID_MAX, ID_MAX)) is not None:
             classroom_id, page = values
@@ -148,8 +170,9 @@ class ConsultationsMixin:
                 ).order_by(Consultation.id.desc()), page, f"cs:list:{classroom_id}",
                     f"{CONSULTATION_BUTTON} | {classroom.title}",
                     lambda item: (item.title, f"cs:view:{item.id}"),
-                    [("➕ تعریف مشاوره", f"cs:new:{classroom_id}"), ("کلاس‌ها", "cs:classes:0")]
-                    if admin else [("بازگشت به کلاس", f"ed:class:{classroom_id}")])
+                    ([("➕ تعریف مشاوره", f"cs:new:{classroom_id}")] if admin else [])
+                    + [("ارسال دستی پیام مشاوره", f"cs:message:{classroom_id}"),
+                       ("بازگشت", "cs:classes:0" if admin else f"ed:class:{classroom_id}")])
             return
         if action in ("view", "export") and (values := identifiers(args, ID_MAX)) is not None:
             consultation = session.get(Consultation, values[0])
@@ -160,6 +183,7 @@ class ConsultationsMixin:
                 return
             if action == "view":
                 rows = [[("📥 گزارش اکسل نوبت‌ها", f"cs:export:{consultation.id}")]] if enabled(session, "excel") else []
+                rows.append([("ارسال دعوت به خانواده‌ها", f"cs:invite:{consultation.id}")])
                 self.say(session, chat_id, f"{consultation.title}\n\n{consultation.description}", keyboard(
                     rows + [[("بازگشت", f"cs:list:{consultation.classroom_id}:0")]]))
             elif self.allow(session, chat_id, ["excel"]):
@@ -170,6 +194,52 @@ class ConsultationsMixin:
                 }, dedupe_key=f"csreport:{user_id}:{consultation.id}:{secrets.token_hex(12)}"))
                 self.audit(session, user_id, "consultation_export", consultation_id=consultation.id)
             return
+        if action in ("message", "invite") and (values := identifiers(args, ID_MAX)) is not None:
+            item = session.get(Consultation, values[0]) if action == "invite" else None
+            if action == "invite" and item is None:
+                return
+            room = item.classroom_id if item else values[0]
+            if not self.consultation_notice_access(session, chat_id, user_id, room):
+                return
+            draft = {"classroom_id": room, "consultation_id": item.id if item else None}
+            if item:
+                self.consultation_notice_audience(session, chat_id, state, {**draft, "body": f"{item.title}\n\n{item.description}"})
+            else:
+                self.set_state(state, mode="consultation_notice_body", draft=draft)
+                self.say(session, chat_id, "متن پیام مشاوره را بفرستید (حداکثر ۱۵۰۰ نویسه).",
+                         keyboard([[("لغو", "cs:cancel")]]))
+            return
+        if action == "cancel" and not args and pending.get("mode", "").startswith("consultation_"):
+            self.set_state(state)
+            self.say(session, chat_id, "عملیات مشاوره لغو شد.")
+            return
+        if action in ("noticeall", "noticepick", "noticesend") and args == [pending.get("nonce")]:
+            mode = pending.get("mode")
+            if mode not in ("consultation_notice_audience", "consultation_notice_confirm"):
+                return
+            draft = pending["draft"]
+            if not self.consultation_notice_access(session, chat_id, user_id, draft["classroom_id"]):
+                return
+            if action == "noticeall" and mode == "consultation_notice_audience":
+                self.consultation_notice_preview(session, chat_id, state, draft, None)
+            elif action == "noticepick" and mode == "consultation_notice_audience" and draft["classroom_id"]:
+                self.set_state(state, mode="consultation_notice_codes", draft=draft)
+                self.say(session, chat_id, "کد ملی دانش‌آموزان خانواده‌های موردنظر را با فاصله یا در خط‌های جدا بفرستید.",
+                         keyboard([[("لغو", "cs:cancel")]]))
+            elif action == "noticesend" and mode == "consultation_notice_confirm":
+                targets = self.consultation_notice_targets(session, draft["classroom_id"], pending["codes"])
+                self.set_state(state)
+                nonce = secrets.token_hex(8)
+                for guardian, (recipient, student_id) in targets.items():
+                    item_id = draft["consultation_id"]
+                    payload = {"chat_id": recipient, "text": "مشاوره\n\n" + draft["body"]}
+                    if item_id:
+                        payload["reply_markup"] = keyboard([[("مشاهده و رزرو نوبت", f"cf:slots:{item_id}:0")]])
+                    session.add(Outbox(method="sendMessage", payload=payload,
+                                       dedupe_key=f"csnotice:{user_id}:{draft['classroom_id']}:{guardian}:{student_id}:{nonce}"))
+                self.audit(session, user_id, "consultation_notice", classroom_id=draft["classroom_id"], recipients=len(targets))
+                self.say(session, chat_id, f"پیام برای {len(targets)} حساب ولی در صف ارسال قرار گرفت.")
+            return
         if not admin:
             self.say(session, chat_id, "فقط ادمین می‌تواند مشاوره تعریف کند.")
             return
@@ -177,9 +247,6 @@ class ConsultationsMixin:
             self.set_state(state, mode="consultation_title", draft={"classroom_id": values[0]})
             self.say(session, chat_id, "عنوان مشاوره را بفرستید (مثلاً مشاوره تحصیلی).",
                      keyboard([[("لغو", "cs:cancel")]]))
-        elif action == "cancel" and not args and pending.get("mode", "").startswith("consultation_"):
-            self.set_state(state)
-            self.say(session, chat_id, "تعریف مشاوره لغو شد.")
         elif action == "input" and len(args) == 2 and args[0] in ("auto", "manual") and (
                 pending.get("mode") == "consultation_method" and args[1] == pending.get("nonce")):
             self.set_state(state, mode="consultation_slots", draft=pending["draft"], automatic=args[0] == "auto")
@@ -202,6 +269,9 @@ class ConsultationsMixin:
                  keyboard([[("لغو", "cs:cancel")]]))
 
     def consultation_message(self, session, chat_id, user_id, state, text):
+        if state.data.get("mode", "").startswith("consultation_notice_"):
+            self.consultation_notice_message(session, chat_id, user_id, state, text)
+            return
         if not is_admin(session, user_id, self.config.admin_id) or not self.allow(session, chat_id, ["consultations"]):
             self.set_state(state)
             return
@@ -244,6 +314,64 @@ class ConsultationsMixin:
                      keyboard([[("انتشار", f"cs:save:{nonce}"), ("لغو", "cs:cancel")]]))
         else:
             self.say(session, chat_id, "برای ادامه یکی از دکمه‌های پیام قبلی را بزنید.", cancel)
+
+    def consultation_notice_access(self, session, chat_id, user_id, room):
+        if not self.allow(session, chat_id, ["consultations"]):
+            return False
+        if room:
+            return self.education_allowed(session, chat_id, user_id, room, "consultation")
+        if is_admin(session, user_id, self.config.admin_id):
+            return True
+        self.say(session, chat_id, "ارسال به همهٔ کلاس‌ها فقط برای مدیریت مجاز است.")
+        return False
+
+    def consultation_notice_audience(self, session, chat_id, state, draft):
+        nonce = secrets.token_hex(8)
+        self.set_state(state, mode="consultation_notice_audience", draft=draft, nonce=nonce)
+        rows = [[("همهٔ خانواده‌های متصل" + (" این کلاس" if draft["classroom_id"] else ""), f"cs:noticeall:{nonce}")]]
+        if draft["classroom_id"]:
+            rows.append([("خانواده‌های انتخابی", f"cs:noticepick:{nonce}")])
+        self.say(session, chat_id, "مخاطبان پیام مشاوره را انتخاب کنید.", keyboard(rows + [[("لغو", "cs:cancel")]]))
+
+    @staticmethod
+    def consultation_notice_targets(session, room, codes):
+        query = consultation_guardians(room or None)
+        if codes is not None:
+            query = query.where(Student.national_id.in_(codes))
+        return {guardian: (chat_id, student) for guardian, chat_id, student in session.execute(query.order_by(Student.id))}
+
+    def consultation_notice_preview(self, session, chat_id, state, draft, codes):
+        count = len(self.consultation_notice_targets(session, draft["classroom_id"], codes))
+        if not count:
+            self.say(session, chat_id, "برای این انتخاب هیچ حساب ولیِ متصلی پیدا نشد.")
+            self.consultation_notice_audience(session, chat_id, state, draft)
+            return
+        nonce = secrets.token_hex(8)
+        self.set_state(state, mode="consultation_notice_confirm", draft=draft, nonce=nonce, codes=codes)
+        self.say(session, chat_id, f"ارسال به {count} حساب ولی تأیید شود؟\n\n{draft['body']}",
+                 keyboard([[("تأیید ارسال", f"cs:noticesend:{nonce}"), ("لغو", "cs:cancel")]]))
+
+    def consultation_notice_message(self, session, chat_id, user_id, state, text):
+        draft = state.data["draft"]
+        if not self.consultation_notice_access(session, chat_id, user_id, draft["classroom_id"]):
+            self.set_state(state)
+            return
+        if state.data["mode"] == "consultation_notice_body":
+            if not 1 <= len(text) <= 1500 or excel.INVALID_XLSX_TEXT.search(text):
+                self.say(session, chat_id, "متن معتبر و حداکثر ۱۵۰۰ نویسه بفرستید.")
+                return
+            self.consultation_notice_audience(session, chat_id, state, {**draft, "body": text})
+        elif state.data["mode"] == "consultation_notice_codes":
+            try:
+                codes = sorted({excel.national_id(value) for value in text.replace("،", " ").replace(",", " ").split()})
+                if not 1 <= len(codes) <= 250:
+                    raise ValueError
+            except ValueError:
+                self.say(session, chat_id, "۱ تا ۲۵۰ کد ملی ۱۰ رقمی معتبر بفرستید.")
+                return
+            self.consultation_notice_preview(session, chat_id, state, draft, codes)
+        else:
+            self.say(session, chat_id, "برای ادامه دکمهٔ مرحلهٔ فعلی را بزنید.")
 
     def consultation_save(self, session, chat_id, user_id, state, draft):
         self.set_state(state)

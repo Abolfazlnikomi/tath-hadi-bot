@@ -4,8 +4,10 @@ from datetime import date
 from sqlalchemy import select
 
 from . import excel
-from .education_access import ID_MAX, active_member, class_member, identifiers
+from .education_access import ID_MAX, active_member, class_access, class_member, identifiers
 from .education_models import AbsenceFollowup
+from .education_records import previous_week
+from .features import enabled
 from .models import Attendance, Enrollment, Student
 from .preferences import is_admin
 from .service import apply_import, members
@@ -45,25 +47,31 @@ class EducationAttendanceMixin:
         back = f"ed:attendance:{classroom_id}:0"
         scope = (user_id, classroom_id, "attendance", 0)
         if action == "attendance":
-            self.education_say(session, chat_id, "حضور و غیاب و پیگیری", [
-                [("ثبت / ویرایش حضور و غیاب امروز", f"ed:roll:{classroom_id}")],
-                [("ویرایش سوابق حضور و غیاب", f"ed:rollhistory:{classroom_id}:0")],
-                [("غیبت‌های ثبت‌شده", f"ed:absences:{classroom_id}:0")],
-                [("ارجاع‌های باز", f"ed:referrals:{classroom_id}:0")],
-                [("بازگشت", f"ed:class:{classroom_id}")],
-            ])
+            rows = [[("حضور و غیاب امروز", f"ed:roll:{classroom_id}")]]
+            if enabled(session, "attendance_history"):
+                rows.append([("ویرایش حضور و غیاب هفته قبل", f"ed:rollhistory:{classroom_id}:0"),
+                             ("غایبان هفته قبل", f"ed:weekabsent:{classroom_id}:0")])
+            rows.append([("غیبت‌های ثبت‌شده", f"ed:absences:{classroom_id}:0")])
+            if enabled(session, "early") and class_access(session, self.config.admin_id, user_id, classroom_id, "early"):
+                rows.append([("زود رفتن", f"ed:early:{classroom_id}:0")])
+            if class_access(session, self.config.admin_id, user_id, classroom_id, "attendance_phone"):
+                rows.append([("شماره تماس ولی", f"ed:attendancephone:{classroom_id}:0")])
+            self.education_say(session, chat_id, "حضور و غیاب و پیگیری", rows + [[("بازگشت", f"ed:class:{classroom_id}")]], scope)
+            return
+        if action in ("rollhistory", "rollday") and not self.allow(session, chat_id, ["attendance_history"]):
             return
         if action == "rollhistory":
             from .education import jalali_day
 
+            start, end = previous_week(excel.today()[0])
             query = select(Attendance.session_date).join(Student, Student.id == Attendance.student_id).join(
                 Enrollment, (Enrollment.student_id == Student.id) & (Enrollment.classroom_id == classroom_id),
             ).where(Attendance.classroom_id == classroom_id, Student.active.is_(True),
-                    Attendance.session_date <= excel.today()[0]).distinct()
+                    Attendance.session_date >= start, Attendance.session_date < end).distinct()
             self.education_page(session, chat_id, query.order_by(Attendance.session_date.desc()), values[1],
                                 f"ed:rollhistory:{classroom_id}", "تاریخ حضور و غیاب را برای ویرایش انتخاب کنید.",
                                 lambda day: (jalali_day(day), f"ed:rollday:{classroom_id}:{day.toordinal()}"),
-                                [("بازگشت", back)], scope)
+                                [("بازگشت", back)], (user_id, classroom_id, "attendance+week", 0))
             return
         if action in ("roll", "rollday"):
             today, _ = excel.today()
@@ -71,6 +79,10 @@ class EducationAttendanceMixin:
             if history and not 1 <= values[1] <= today.toordinal():
                 return
             day = date.fromordinal(values[1]) if history else today
+            start, end = previous_week(today)
+            if history and not start <= day < end:
+                self.say(session, chat_id, "برای ویرایش، یکی از تاریخ‌های ثبت‌شدهٔ هفته قبل را انتخاب کنید.")
+                return
             data = {"classroom_id": classroom_id, "session_date": day.isoformat(),
                     "history": history and day != today, "back": f"ed:rollhistory:{classroom_id}:0" if history else back}
             roster = _roll_roster(session, data)
@@ -114,20 +126,20 @@ class EducationAttendanceMixin:
             return
         if action == "followup":
             self.education_form(session, chat_id, state, "followup",
-                                "علت غیبت را در خط اول و برای ارجاع در خط دوم «ارجاع» یا «بدون ارجاع» بنویسید.\n"
+                                "علت غیبت را بنویسید.\n"
                                 "اگر علت مشخص نیست، «نامشخص» وارد کنید. فقط اطلاعات لازم برای پیگیری آموزشی را بنویسید.",
                                 classroom_id=classroom_id, attendance_id=attendance.id)
         elif action == "resolve":
             if not admin or record is None or not record.referred or record.resolved:
-                self.say(session, chat_id, "بستن ارجاع فقط برای ادمین و ارجاع باز امکان‌پذیر است.")
+                self.say(session, chat_id, "بستن پیگیری قبلی فقط برای ادمین امکان‌پذیر است.")
                 return
-            self.education_preview(session, chat_id, state, "resolve", "این ارجاع به‌عنوان رسیدگی‌شده بسته شود؟",
+            self.education_preview(session, chat_id, state, "resolve", "پیگیری قبلی به‌عنوان رسیدگی‌شده بسته شود؟",
                                    source, classroom_id=classroom_id, attendance_id=attendance.id)
         else:
-            rows = [[("ثبت علت / ارجاع", f"ed:followup:{classroom_id}:{attendance.id}")]] if admin or student.active else []
+            rows = [[("ثبت علت غیبت", f"ed:followup:{classroom_id}:{attendance.id}")]] if admin or student.active else []
             if admin and record and record.referred and not record.resolved:
-                rows.append([("✅ بستن ارجاع", f"ed:resolve:{classroom_id}:{attendance.id}")])
-            status = "رسیدگی‌شده" if record and record.resolved else "ارجاع به مدیریت" if record and record.referred else "بدون ارجاع"
+                rows.append([("✅ بستن پیگیری قبلی", f"ed:resolve:{classroom_id}:{attendance.id}")])
+            status = "رسیدگی‌شده" if record and record.resolved else "پیگیری قبلی باز" if record and record.referred else "—"
             detail_scope = (user_id, classroom_id, "attendance", 0 if admin else student.id)
             self.education_say(session, chat_id, f"{student.full_name} | {attendance.jalali_date}"
                                f"\nعلت: {record.reason if record else 'ثبت نشده'}\nوضعیت: {status}",
@@ -214,14 +226,13 @@ class EducationAttendanceMixin:
         self.education_roll_page(session, chat_id, user_id, state, roster, page)
 
     def education_followup_form(self, session, chat_id, state, data, text):
-        fields = [field.strip() for field in text.splitlines()]
-        if len(fields) != 2 or not 1 <= len(fields[0]) <= 600 or fields[1] not in ("ارجاع", "بدون ارجاع"):
-            self.say(session, chat_id, "علت (حداکثر ۶۰۰ نویسه) و «ارجاع» یا «بدون ارجاع» را در دو خط بفرستید.")
+        if not 1 <= len(text) <= 600 or excel.INVALID_XLSX_TEXT.search(text):
+            self.say(session, chat_id, "علت غیبت را در حداکثر ۶۰۰ نویسه بفرستید.")
             return
         classroom_id, attendance_id = data["classroom_id"], data["attendance_id"]
-        self.education_preview(session, chat_id, state, "followup", f"علت: {fields[0]}\nپیگیری: {fields[1]}\nثبت شود؟",
+        self.education_preview(session, chat_id, state, "followup", f"علت: {text}\nثبت شود؟",
                                f"ed:absenceview:{classroom_id}:{attendance_id}", classroom_id=classroom_id,
-                               attendance_id=attendance_id, reason=fields[0], referred=fields[1] == "ارجاع")
+                               attendance_id=attendance_id, reason=text, referred=False)
 
     def education_attendance_commit(self, session, chat_id, user_id, data):
         classroom_id = data["classroom_id"]
@@ -243,7 +254,7 @@ class EducationAttendanceMixin:
         record = session.get(AbsenceFollowup, attendance.id)
         if data["operation"] == "resolve":
             if not admin or record is None or not record.referred or record.resolved:
-                self.say(session, chat_id, "ارجاع قابل بستن نیست.")
+                self.say(session, chat_id, "پیگیری قابل بستن نیست.")
                 return False
             record.resolved = True
             return True
@@ -253,7 +264,4 @@ class EducationAttendanceMixin:
         else:
             record.reason = data["reason"]
             record.actor_id = user_id
-            if admin or data["referred"]:
-                record.referred = data["referred"]
-                record.resolved = False
         return True

@@ -11,7 +11,7 @@ from . import excel
 from .bot import ADMIN_SETTINGS_BUTTON, REFRESH_BUTTON
 from .config import Config
 from .education_models import GuardianAccount, GuardianLink, Mentor, MentorClass
-from .meetings import TEHRAN, schedule_reminders
+from .meetings import RESPONSES, TEHRAN, schedule_reminders
 from .models import AbsenceRequest, Classroom, Conversation, Enrollment, Meeting, MeetingInvite, Outbox, Setting, Student, utcnow
 from .runtime import Runner
 from .parent_meetings import PHOTO_LIMIT, local_time, parent_delivery_stage, schedule_parent_meetings
@@ -27,10 +27,14 @@ class FakeAPI:
     def validate_photo(self, file_id, limit):
         self.photo = (file_id, limit)
 
+    def call(self, method, payload):
+        self.calls.append((method, payload))
+
 
 class MeetingTests(unittest.TestCase):
     def setUp(self):
         self.api = FakeAPI()
+        self.api.calls = []
         self.runner = Runner(Config("test-token", "unused"), self.api, create_engine("sqlite://"))
         self.addCleanup(self.runner.engine.dispose)
         self.runner.initialize()
@@ -130,15 +134,21 @@ class MeetingTests(unittest.TestCase):
         self.send(201, "/family_meetings")
         self.assertIn("آموزشی", self.last(201)["reply_markup"]["inline_keyboard"][0][0]["text"])
         self.send(202, callback=f"pf:r:{meeting_id}:1:new:yes")
-        self.assertIn("/family", self.last(202)["text"])
+        self.assertIn("از طریق مدیریت", self.last(202)["text"])
         for stage, answer in (("new", "yes"), ("three", "no"), ("one", "yes")):
             self.send(201, callback=f"pf:r:{meeting_id}:1:{stage}:{answer}")
+            if answer == "no":
+                self.assertIn("علت عدم حضور", self.last(201)["text"])
+                self.send(201, "/cancel")
+                self.assertIn("علت عدم حضور", self.last(201)["text"])
+                self.send(201, "تداخل کاری")
             self.assertIn("ثبت شد", self.last(201)["text"])
         self.send(admin, callback=f"pm:export:{meeting_id}")
         book = load_workbook(BytesIO(base64.b64decode(self.last(admin, "sendDocument")["_file"]["content"])))
         report = book["پاسخ جامع والدین"]
         self.assertEqual([report.cell(2, index).value for index in (4, 5, 6)],
-                         ["شرکت می‌کنم", "شرکت نمی‌کنم", "شرکت می‌کنم"])
+                         [RESPONSES["yes"], RESPONSES["no"], RESPONSES["yes"]])
+        self.assertIn("تداخل کاری", [row[6] for row in book["ریز مراحل و نسخه‌ها"].values])
         book.close()
         self.send(admin, callback=f"pm:edit:{meeting_id}")
         self.send(admin, callback="pm:next")
@@ -192,7 +202,7 @@ class MeetingTests(unittest.TestCase):
         self.assertIn("ثبت شد", self.last(301)["text"])
         self.send(admin, callback=f"mm:export:{meeting_id}")
         book = load_workbook(BytesIO(base64.b64decode(self.last(admin, "sendDocument")["_file"]["content"])))
-        self.assertEqual(book["پاسخ جامع مربیان"]["D2"].value, "شرکت می‌کنم")
+        self.assertEqual(book["پاسخ جامع مربیان"]["D2"].value, RESPONSES["yes"])
         book.close()
         self.send(admin, callback=f"mm:delete:{meeting_id}")
         self.send(admin, callback=self.last(admin)["reply_markup"]["inline_keyboard"][0][0]["callback_data"])
@@ -211,22 +221,27 @@ class MeetingTests(unittest.TestCase):
         with self.runner.sessions() as session:
             notices = session.scalars(select(Outbox).where(Outbox.dedupe_key.startswith("meeting:"))).all()
             self.assertEqual(len(notices), 6)
-            self.assertEqual(sum("reply_markup" in row.payload for row in notices), 2)
+            self.assertEqual(sum("reply_markup" in row.payload for row in notices), 6)
         self.send(101, "📅 جلسات من")
+        self.assertEqual([button["callback_data"] for button in self.last(101)["reply_markup"]["inline_keyboard"][0]],
+                         ["pf:list:0", "my:page:0"])
+        self.send(101, callback="my:page:0")
         self.assertIn("سالن مدرسه", self.last(101)["text"])
         self.send(101, callback=f"mr:{meeting_id}:yes")
         self.send(102, callback=f"mr:{meeting_id}:no")
+        self.send(102, "هم‌زمانی با کلاس دیگری")
         admin = self.runner.config.admin_id
         self.send(admin, callback=f"mt:export:{meeting_id}")
         book = load_workbook(BytesIO(base64.b64decode(self.last(admin, "sendDocument")["_file"]["content"])))
-        self.assertEqual(book["شرکت می‌کنم"]["A2"].value, "0012345678")
-        self.assertEqual(book["شرکت نمی‌کنم"]["A2"].value, "0012345679")
+        self.assertEqual(book[RESPONSES["yes"]]["A2"].value, "0012345678")
+        self.assertEqual(book[RESPONSES["no"]]["A2"].value, "0012345679")
+        self.assertEqual(book[RESPONSES["no"]]["F2"].value, "هم‌زمانی با کلاس دیگری")
         self.assertEqual(book["بدون پاسخ"].max_row, 1)
         book.close()
 
     def test_excel_invites_only_selected_student(self):
         meeting_id = self.create("e")
-        self.send(102, "📅 جلسات من")
+        self.send(102, callback="my:page:0")
         self.assertIn("جلسه‌ای برای شما ثبت نشده", self.last(102)["text"])
         self.send(102, callback=f"mr:{meeting_id}:yes")
         self.assertIn("در دسترس نیست", self.last(102)["text"])
@@ -284,7 +299,10 @@ class MeetingTests(unittest.TestCase):
 
     def test_absence_confirmation_and_excel(self):
         self.send(101, callback=f"absence_cls:{self.room_id}")
-        self.send(101, "فردا")
+        days = self.last(101)["reply_markup"]["inline_keyboard"][0]
+        self.assertIn("چهارشنبه", days[0]["text"])
+        self.assertIn("پنجشنبه", days[1]["text"])
+        self.send(101, callback=days[0]["callback_data"])
         self.send(101, "بیماری")
         confirmation = self.last(101)["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
         self.send(101, callback=confirmation)
@@ -298,3 +316,22 @@ class MeetingTests(unittest.TestCase):
         report = load_workbook(BytesIO(base64.b64decode(self.last(admin, "sendDocument")["_file"]["content"])))
         self.assertEqual(report.active["C2"].value, "0012345678")
         report.close()
+
+    def test_student_notice_delivers_and_pending_response_gets_one_followup(self):
+        meeting_id = self.create("e")
+        while self.runner.deliver_one():
+            pass
+        notices = [payload for method, payload in self.api.calls if method == "sendMessage" and payload["chat_id"] == 101]
+        self.assertEqual(len(notices), 1)
+        buttons = notices[0]["reply_markup"]["inline_keyboard"][0]
+        self.send(101, callback=buttons[1]["callback_data"])
+        self.send(101, "/cancel")
+        with self.runner.sessions.begin() as session:
+            self.assertIsNone(session.get(MeetingInvite, (meeting_id, self.student_ids[0])).response)
+            near = session.get(Meeting, meeting_id).starts_at.replace(tzinfo=utcnow().tzinfo) - timedelta(hours=2)
+            schedule_reminders(session, near)
+            schedule_reminders(session, near)
+            self.assertEqual(len(session.scalars(select(Outbox).where(Outbox.dedupe_key.endswith(":again"))).all()), 1)
+        self.send(101, "سفر خانوادگی")
+        with self.runner.sessions() as session:
+            self.assertEqual(session.get(MeetingInvite, (meeting_id, self.student_ids[0])).response_reason, "سفر خانوادگی")

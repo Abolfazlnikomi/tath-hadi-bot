@@ -11,12 +11,14 @@ from zoneinfo import ZoneInfo
 
 
 HEADERS = {
-    "students": ["نام و نام خانوادگی", "کد ملی", "شماره تماس", "شماره تماس پدر", "شماره تماس مادر"],
+    "students": ["نام و نام خانوادگی", "کد ملی", "شماره تماس", "شماره تماس پدر", "شماره تماس مادر", "پایه", "مدرسه"],
     "mentors": ["نام و نام خانوادگی", "کد ملی", "شماره تماس"],
     "mentor_codes": ["نام و نام خانوادگی", "کد ملی", "شماره تماس", "کد فعال‌سازی"],
     "attendance": ["کد ملی", "نام و نام خانوادگی", "وضعیت (حاضر / غایب)"],
     "discounts": ["کد ملی", "نام و نام خانوادگی", "کد تخفیف", "توضیحات/عنوان دوره"],
     "meeting_invites": ["کد ملی"],
+    "observations": ["کلاس", "کد ملی", "نام و نام خانوادگی", "تاریخ شمسی", "توضیح"],
+    "weekly_absences": ["کلاس", "کد ملی", "نام و نام خانوادگی", "تاریخ شمسی", "علت ثبت‌شده"],
 }
 STUDENT_PHONE_FIELDS = ("phone", "father_phone", "mother_phone")
 DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
@@ -64,7 +66,7 @@ def phone_number(value, optional=False):
 
 def student_phone_columns(headers):
     required = HEADERS["students"][:2]
-    optional = dict(zip(HEADERS["students"][2:], STUDENT_PHONE_FIELDS))
+    optional = dict(zip(HEADERS["students"][2:], (*STUDENT_PHONE_FIELDS, "grade", "school")))
     if (headers[:2] != required or len(set(headers)) != len(headers)
             or any(header not in optional for header in headers[2:])):
         raise ExcelError("عنوان ستون‌ها را بررسی کنید؛ «نام و نام خانوادگی» و «کد ملی» الزامی‌اند و ستون‌های شماره تماس اختیاری‌اند.")
@@ -193,7 +195,12 @@ def parse(content, kind, classroom_id, max_rows=10000):
                         value = values[column]
                         if value:
                             try:
-                                record[field] = None if value == "-" else phone_number(value)
+                                if field in STUDENT_PHONE_FIELDS:
+                                    record[field] = None if value == "-" else phone_number(value)
+                                else:
+                                    if len(value) > (40 if field == "grade" else 200) or INVALID_XLSX_TEXT.search(value):
+                                        raise ExcelError("مقدار نامعتبر یا بیش از حد طولانی است.")
+                                    record[field] = value
                             except ExcelError as error:
                                 raise ExcelError(f"ستون «{header}»: {error}") from error
                     key = code

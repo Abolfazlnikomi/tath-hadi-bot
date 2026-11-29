@@ -21,6 +21,8 @@ PARENT_BUTTON = "📅 جلسات والدین"
 MENTOR_MEETING_BUTTON = "📅 جلسات مربیان"
 PHOTO_LIMIT = 1024 * 1024
 STAGES = {"new": "دعوت اولیه", "three": "یادآوری سه روز قبل", "one": "یادآوری یک روز قبل"}
+FOLLOWUP_STAGE = "again"
+STAGE_LABELS = {**STAGES, FOLLOWUP_STAGE: "پیگیری دعوت بدون پاسخ"}
 PAGE_SIZE = 8
 
 
@@ -72,7 +74,7 @@ def audience_filter(mentors):
 def eligible_mentors():
     return select(Mentor.user_id, ParentMeetingClass.meeting_id).select_from(Mentor).join(MentorClass).join(
         ParentMeetingClass, ParentMeetingClass.classroom_id == MentorClass.classroom_id,
-    ).where(Mentor.active.is_(True)).distinct()
+    ).where(Mentor.active.is_(True), Mentor.attendance_only.is_(False)).distinct()
 
 
 def meeting_recipients(meeting_id, mentors):
@@ -93,6 +95,10 @@ def find_stage(session, model, recipient_column, meeting_id, revision, user_id, 
     return session.get(model, {"meeting_id": meeting_id, "revision": revision, recipient_column.key: user_id, "stage": stage})
 
 
+def parent_response_row(meeting, stage, route="pf"):
+    return [(RESPONSES[choice], f"{route}:r:{meeting.id}:{meeting.revision}:{stage}:{choice}") for choice in ("yes", "no")]
+
+
 def queue_parent_stage(session, meeting, user_id, chat_id, stage, info, mentors=False):
     model, recipient_column = stage_model(mentors)
     if find_stage(session, model, recipient_column, meeting.id, meeting.revision, user_id, stage) is not None:
@@ -103,12 +109,11 @@ def queue_parent_stage(session, meeting, user_id, chat_id, stage, info, mentors=
         session.add(Outbox(method="sendPhoto", dedupe_key=f"{prefix}:p",
                            payload={"chat_id": chat_id, "photo": meeting.photo_id, "caption": meeting.topic}))
     audience = " | جلسه مربیان" if mentors else ""
-    payload = {"chat_id": chat_id, "text": f"📅 {STAGES.get(stage, 'لغو جلسه')}{audience}\n\n{info}"}
+    payload = {"chat_id": chat_id, "text": f"📅 {STAGE_LABELS.get(stage, 'لغو جلسه')}{audience}\n\n{info}"}
     if stage != "cancel":
         payload["text"] += "\n\nدر جلسه شرکت می‌کنید؟"
         route = "mf" if mentors else "pf"
-        payload["reply_markup"] = keyboard([[(RESPONSES[choice], f"{route}:r:{meeting.id}:{meeting.revision}:{stage}:{choice}")
-                                             for choice in ("yes", "no")]])
+        payload["reply_markup"] = keyboard([parent_response_row(meeting, stage, route)])
     session.add(Outbox(method="sendMessage", payload=payload, dedupe_key=f"{prefix}:t"))
 
 
@@ -131,6 +136,18 @@ def schedule_parent_meetings(session, now=None, only=None):
             queue_parent_stage(session, meeting, user_id, chat_id, "new", info, mentors)
             if reminder is not None:
                 queue_parent_stage(session, meeting, user_id, chat_id, reminder, info, mentors)
+            model, recipient_column = stage_model(mentors)
+            initial = find_stage(session, model, recipient_column, meeting.id, meeting.revision, user_id, "new")
+            if (remaining <= timedelta(hours=3) and initial.delivered_at is not None
+                    and utc(initial.delivered_at) <= now - timedelta(minutes=30)
+                    and not has_parent_answer(session, meeting, user_id, mentors)):
+                queue_parent_stage(session, meeting, user_id, chat_id, FOLLOWUP_STAGE, info, mentors)
+
+
+def has_parent_answer(session, meeting, user_id, mentors):
+    model, recipient = stage_model(mentors)
+    return session.scalar(select(model.stage).where(model.meeting_id == meeting.id, model.revision == meeting.revision,
+                                                    recipient == user_id, model.response.is_not(None)).limit(1)) is not None
 
 
 def parent_delivery_stage(session, message, now):
@@ -148,7 +165,7 @@ def parent_delivery_stage(session, message, now):
     if stage == "cancel":
         return find_stage(session, model, recipient_column, meeting_id, version, guardian_id, stage) if meeting.cancelled else None
     expiry = utc(meeting.starts_at) - (timedelta(days=1) if stage == "three" else timedelta())
-    if meeting.cancelled or now >= expiry:
+    if meeting.cancelled or now >= expiry or (stage == FOLLOWUP_STAGE and has_parent_answer(session, meeting, guardian_id, mentors)):
         return None
     return find_stage(session, model, recipient_column, meeting_id, version, guardian_id, stage)
 
@@ -159,7 +176,8 @@ def parent_report(session, meeting):
     overview = book.create_sheet("خلاصه جلسه")
     current = book.create_sheet("پاسخ جامع مربیان" if mentors else "پاسخ جامع والدین")
     history = book.create_sheet("ریز مراحل و نسخه‌ها")
-    for sheet in (overview, current, history):
+    answer_sheets = {choice: book.create_sheet(RESPONSES[choice]) for choice in ("yes", "no", None)}
+    for sheet in (overview, current, history, *answer_sheets.values()):
         sheet.sheet_view.rightToLeft = True
         sheet.freeze_panes = "A2"
     from .coins import _append
@@ -167,8 +185,10 @@ def parent_report(session, meeting):
     _append(overview, ("بخش و اطلاعات جلسه", "نسخه", "وضعیت"))
     _append(overview, (detail(session, meeting), meeting.revision, "لغوشده" if meeting.cancelled else "ثبت‌شده"))
     id_label = "شناسه مربی" if mentors else "شناسه ولی"
-    _append(current, (id_label, "نام مربی" if mentors else "دانش‌آموزان مرتبط", "وضعیت دریافت", *STAGES.values(), "آخرین پاسخ"))
-    _append(history, ("نسخه", id_label, "مرحله", "زمان ارسال", "پاسخ", "زمان پاسخ"))
+    _append(current, (id_label, "نام مربی" if mentors else "دانش‌آموزان مرتبط", "وضعیت دریافت", *STAGES.values(), "آخرین پاسخ", "علت عدم حضور"))
+    _append(history, ("نسخه", id_label, "مرحله", "زمان ارسال", "پاسخ", "زمان پاسخ", "علت عدم حضور"))
+    for sheet in answer_sheets.values():
+        _append(sheet, (id_label, "نام یا دانش‌آموزان مرتبط", "وضعیت دریافت", "علت عدم حضور"))
     names = {}
     if mentors:
         recipients = meeting_recipients(meeting.id, True).subquery()
@@ -184,9 +204,9 @@ def parent_report(session, meeting):
     records = {}
     for item in session.scalars(select(model).where(model.meeting_id == meeting.id).order_by(model.revision, recipient_column, model.stage)):
         user_id = getattr(item, recipient_column.key)
-        _append(history, (item.revision, str(user_id), STAGES.get(item.stage, "لغو"),
+        _append(history, (item.revision, str(user_id), STAGE_LABELS.get(item.stage, "لغو"),
                           local_time(item.delivered_at) if item.delivered_at else "ارسال نشده",
-                          RESPONSES[item.response], local_time(item.responded_at) if item.responded_at else ""))
+                          RESPONSES[item.response], local_time(item.responded_at) if item.responded_at else "", item.response_reason or ""))
         if item.revision == meeting.revision:
             records.setdefault(user_id, {})[item.stage] = item
     for user_id in sorted(names.keys() | records.keys()):
@@ -196,7 +216,11 @@ def parent_report(session, meeting):
         _append(current, (str(user_id), "، ".join(names.get(user_id, [])),
                           "فعال" if user_id in reachable else "غیرفعال",
                           *(RESPONSES[steps[stage].response] if stage in steps else "مرحله ثبت نشده" for stage in STAGES),
-                          RESPONSES[latest.response if latest else None]))
+                          RESPONSES[latest.response if latest else None], (latest.response_reason or "") if latest else ""))
+        _append(answer_sheets[latest.response if latest else None], (
+            str(user_id), "، ".join(names.get(user_id, [])), "فعال" if user_id in reachable else "غیرفعال",
+            (latest.response_reason or "") if latest else "",
+        ))
     output = BytesIO()
     book.save(output)
     return output.getvalue()
@@ -437,15 +461,20 @@ class ParentMeetingsMixin:
         mentors = route == "mf"
         if mentors:
             account = session.get(Mentor, user_id)
-            if account is None or not account.active or chat_id != user_id:
+            if account is None or not account.active or account.attendance_only or chat_id != user_id:
                 self.say(session, chat_id, "فقط مربیان فعال به جلسات مربیان دسترسی دارند.")
                 return
             linked = eligible_mentors().where(Mentor.user_id == user_id).with_only_columns(ParentMeetingClass.meeting_id)
         else:
             account = session.get(GuardianAccount, user_id)
             if account is None or account.chat_id != chat_id:
-                self.say(session, chat_id, "برای دسترسی، دریافت پیام اولیا را با /family فعال کنید.")
-                return
+                if action == "list" and account is not None:
+                    self.education_guardian_command(session, chat_id, user_id, True)
+                    if account.chat_id != chat_id:
+                        return
+                else:
+                    self.say(session, chat_id, "برای دسترسی، ابتدا حساب ولی را از طریق مدیریت به دانش‌آموز متصل کنید.")
+                    return
             linked = linked_meetings(user_id)
         meetings = select(ParentMeeting).where(ParentMeeting.id.in_(linked), audience_filter(mentors), ParentMeeting.cancelled.is_(False))
         if action == "list":
@@ -471,14 +500,51 @@ class ParentMeetingsMixin:
                 self.say(session, chat_id, "جلسه در دسترس نیست.")
                 return
             if action == "view":
-                self.say(session, chat_id, detail(session, meeting),
-                         keyboard([[("بازگشت", f"{route}:section:{meeting.section_id}:0")]]))
-            elif len(args) == 4 and args[2] in STAGES and args[3] in ("yes", "no"):
+                model, recipient_column = stage_model(mentors)
+                rows = [[("بازگشت", f"{route}:section:{meeting.section_id}:0")]]
+                if utc(meeting.starts_at) > utcnow():
+                    for key in reversed(tuple(STAGE_LABELS)):
+                        if find_stage(session, model, recipient_column, meeting.id, meeting.revision, user_id, key):
+                            rows.insert(0, parent_response_row(meeting, key, route))
+                            break
+                self.say(session, chat_id, detail(session, meeting), keyboard(rows))
+            elif len(args) == 4 and args[2] in STAGE_LABELS and args[3] in ("yes", "no"):
                 now = utcnow()
                 model, recipient_column = stage_model(mentors)
-                stage = find_stage(session, model, recipient_column, meeting.id, values[1], user_id, args[2])
-                if stage is None or values[1] != meeting.revision or now >= utc(meeting.starts_at):
+                if values[1] != meeting.revision or now >= utc(meeting.starts_at):
                     self.say(session, chat_id, "این دعوت منقضی شده است.")
                     return
-                stage.response, stage.responded_at = args[3], now
-                self.say(session, chat_id, f"✅ پاسخ «{STAGES[args[2]]}» ثبت شد: {RESPONSES[args[3]]}")
+                stage = find_stage(session, model, recipient_column, meeting.id, values[1], user_id, args[2])
+                if stage is None and args[2] == "new":
+                    schedule_parent_meetings(session, now, only=meeting.id)
+                    stage = find_stage(session, model, recipient_column, meeting.id, values[1], user_id, args[2])
+                if stage is None:
+                    self.say(session, chat_id, "این دعوت منقضی شده است.")
+                    return
+                state = self.state(session, user_id)
+                if args[3] == "no":
+                    self.set_state(state, mode="rsvp_reason", target=route, meeting_id=meeting.id,
+                                   revision=meeting.revision, stage=args[2])
+                    self.say(session, chat_id, "لطفاً علت عدم حضور را بنویسید؛ بدون دلیل پاسخ ثبت نمی‌شود.")
+                    return
+                self.set_state(state)
+                stage.response, stage.response_reason, stage.responded_at = "yes", None, now
+                self.say(session, chat_id, f"✅ پاسخ «{STAGE_LABELS[args[2]]}» ثبت شد: {RESPONSES[args[3]]}")
+
+    def parent_meeting_reason(self, session, chat_id, user_id, state, text):
+        data = state.data
+        self.set_state(state)
+        meeting = session.get(ParentMeeting, data["meeting_id"])
+        mentors = data["target"] == "mf"
+        if (meeting is None or meeting.revision != data["revision"] or meeting.cancelled
+                or utc(meeting.starts_at) <= utcnow() or (session.get(MentorMeeting, meeting.id) is not None) != mentors
+                or (user_id, chat_id) not in session.execute(meeting_recipients(meeting.id, mentors)).all()):
+            self.say(session, chat_id, "این دعوت دیگر در دسترس نیست.")
+            return
+        model, recipient_column = stage_model(mentors)
+        stage = find_stage(session, model, recipient_column, meeting.id, meeting.revision, user_id, data["stage"])
+        if stage is None:
+            self.say(session, chat_id, "این دعوت دیگر در دسترس نیست.")
+            return
+        stage.response, stage.response_reason, stage.responded_at = "no", text, utcnow()
+        self.say(session, chat_id, "✅ پاسخ و علت عدم حضور ثبت شد.")

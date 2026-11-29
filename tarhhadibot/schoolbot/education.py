@@ -6,12 +6,14 @@ from sqlalchemy import select
 
 from . import excel
 from .education_access import (
-    ID_MAX, PERMISSIONS, active_member, class_access, class_member, class_students, family_recipients, identifiers, mentor_active,
+    ID_MAX, PERMISSIONS, active_member, class_access, class_member, class_students, family_recipients,
+    identifiers, mentor_active,
 )
 from .education_admin import ADMIN_ROUTES, EducationAdminMixin
 from .education_attendance import ATTENDANCE_ROUTES, EducationAttendanceMixin
 from .education_homework import HOMEWORK_ROUTES, EducationHomeworkMixin
-from .education_models import FamilyMessage, GuardianAccount, GuardianLink, MentorClass, SessionReport
+from .education_models import FamilyMessage, GuardianAccount, GuardianLink, MentorClass, SessionReport, StudentObservation
+from .education_records import EducationRecordsMixin, RECORD_ROUTES
 from .features import CONSULTATION_BUTTON, enabled
 from .models import Classroom, Outbox, Student
 
@@ -22,11 +24,13 @@ ROUTES = {
     "class": (None, 1), "roster": ("roster", 2), "student": ("roster", 2),
     "reports": ("reports", 2), "report": ("reports", 2), "reportnew": ("reports", 1),
     "family": ("family", 2), "familymsg": ("family", 2), "familycontact": ("family", 2),
-    **ATTENDANCE_ROUTES, **HOMEWORK_ROUTES,
+    "attendancephone": ("attendance_phone", 2), "attendancecontact": ("attendance_phone", 2),
+    **ATTENDANCE_ROUTES, **HOMEWORK_ROUTES, **RECORD_ROUTES,
 }
 OPERATION_FEATURE = {
     "report": "reports", "family": "family", "roll": "attendance",
     "followup": "attendance", "resolve": "attendance", "homework": "homework", "feedback": "homework",
+    "behavior": "behavior", "early": "early",
 }
 
 
@@ -46,7 +50,7 @@ def education_date(text):
     return jdatetime.date(*result).togregorian()
 
 
-class EducationMixin(EducationAdminMixin, EducationAttendanceMixin, EducationHomeworkMixin):
+class EducationMixin(EducationAdminMixin, EducationAttendanceMixin, EducationHomeworkMixin, EducationRecordsMixin):
     def education_say(self, session, chat_id, text, rows=None, scope=None):
         markup = None if rows is None else {"inline_keyboard": [
             [{"text": label, "callback_data": data} for label, data in row] for row in rows
@@ -103,10 +107,10 @@ class EducationMixin(EducationAdminMixin, EducationAttendanceMixin, EducationHom
             return
         account.chat_id = chat_id if subscribe else None
         if subscribe:
-            rows = [[("📅 جلسات والدین", "pf:list:0")]]
+            rows = [[("📅 جلسات والدین", "pf:list:0")]] if enabled(session, "meetings") else []
             if enabled(session, "consultations"):
                 rows.append([(CONSULTATION_BUTTON, "cf:list:0")])
-            self.education_say(session, chat_id, "دریافت پیام خانواده فعال شد.", rows)
+            self.education_say(session, chat_id, "دریافت پیام خانواده فعال شد.", rows or None)
         else:
             self.say(session, chat_id, "دریافت پیام خانواده متوقف شد.")
 
@@ -115,13 +119,18 @@ class EducationMixin(EducationAdminMixin, EducationAttendanceMixin, EducationHom
         query = select(Classroom).order_by(Classroom.id)
         if not admin:
             query = query.join(MentorClass).where(MentorClass.mentor_id == user_id)
+        controls = [("مدیریت مربیان", "ed:manage:0")] if admin else []
+        if admin and enabled(session, "attendance") and enabled(session, "attendance_history"):
+            controls.append(("غایبان هفته قبل | همهٔ کلاس‌ها", "ed:weekall:0"))
         self.education_page(session, chat_id, query, page, "ed:classes", "🎓 کلاس‌های پنل آموزشی",
                             lambda classroom: (classroom.title, f"ed:class:{classroom.id}"),
-                            [("مدیریت مربیان", "ed:manage:0")] if admin else [])
+                            controls)
 
     def education_allowed(self, session, chat_id, user_id, classroom_id, feature):
         allowed = class_access(session, self.config.admin_id, user_id, classroom_id, feature)
-        if allowed and feature == "attendance":
+        if allowed and feature in ("attendance", "attendance_phone", "early", "behavior", "consultation"):
+            allowed = enabled(session, {"attendance_phone": "attendance", "consultation": "consultations"}.get(feature, feature))
+        if allowed and feature == "early":
             allowed = enabled(session, "attendance")
         if not allowed:
             self.say(session, chat_id, "دسترسی به این کلاس یا امکان مجاز نیست.")
@@ -134,6 +143,8 @@ class EducationMixin(EducationAdminMixin, EducationAttendanceMixin, EducationHom
                 self.say(session, chat_id, "فقط ادمین به این عملیات دسترسی دارد.")
             return admin
         if operation in OPERATION_FEATURE:
+            if operation == "roll" and data.get("history") and not self.allow(session, chat_id, ["attendance_history"]):
+                return False
             return self.education_allowed(session, chat_id, user_id, data["classroom_id"], OPERATION_FEATURE[operation])
         return False
 
@@ -141,6 +152,13 @@ class EducationMixin(EducationAdminMixin, EducationAttendanceMixin, EducationHom
         _, action, *args = payload.split(":")
         if not (admin or mentor_active(session, user_id)):
             self.say(session, chat_id, "دسترسی به پنل آموزشی مجاز نیست.")
+            return
+        if action in ("weekall", "weekallxlsx"):
+            if admin:
+                values = identifiers(args, ID_MAX) if action == "weekall" else (() if not args else None)
+                if values is not None:
+                    self.education_week_absences(session, chat_id, user_id, page=values[0] if values else 0,
+                                                 export=action == "weekallxlsx")
             return
         if action in ADMIN_ROUTES:
             if not admin:
@@ -187,11 +205,11 @@ class EducationMixin(EducationAdminMixin, EducationAttendanceMixin, EducationHom
         scope = (user_id, classroom_id, feature, 0)
         if action == "class":
             routes = {"roster": "roster", "reports": "reports", "attendance": "attendance",
-                      "homework": "homework", "family": "family", "coins": "coins"}
-            rows = [[(label, f"ed:{routes[key]}:{classroom_id}:0" if key != "coins" else f"coins:categories:{classroom_id}:0")]
+                      "homework": "homework", "family": "family", "coins": "coins", "behavior": "behavior"}
+            rows = [[(label, f"ed:{routes[key]}:{classroom_id}:0" if key != "coins" else f"coins:class:{classroom_id}")]
                     for key, (_, label) in PERMISSIONS.items()
                     if key in routes and class_access(session, self.config.admin_id, user_id, classroom_id, key)
-                    and (key not in ("attendance", "coins") or enabled(session, key))]
+                    and (key not in ("attendance", "coins", "behavior") or enabled(session, key))]
             if enabled(session, "consultations") and class_access(
                     session, self.config.admin_id, user_id, classroom_id, "consultation"):
                 rows.append([(CONSULTATION_BUTTON, f"cs:list:{classroom_id}:0")])
@@ -223,6 +241,18 @@ class EducationMixin(EducationAdminMixin, EducationAttendanceMixin, EducationHom
                                + (family_phones(student) if can_view_phones else ""),
                                [[("بازگشت", f"ed:roster:{classroom_id}:0")]],
                                (user_id, classroom_id, "roster+family" if can_view_phones else feature, student.id))
+        elif action in ("attendancephone", "attendancecontact"):
+            if action == "attendancephone":
+                self.education_page(session, chat_id, class_students(classroom_id).order_by(Student.full_name, Student.id),
+                                    values[1], f"ed:attendancephone:{classroom_id}", "شماره تماس ولی | انتخاب دانش‌آموز",
+                                    lambda student: (student.full_name, f"ed:attendancecontact:{classroom_id}:{student.id}"),
+                                    [("بازگشت", f"ed:attendance:{classroom_id}:0")], scope)
+            elif (student := active_member(session, classroom_id, values[1])) is not None:
+                self.education_say(session, chat_id, student.full_name + family_phones(student),
+                                   [[("بازگشت", f"ed:attendancephone:{classroom_id}:0")]],
+                                   (user_id, classroom_id, "attendance_phone", student.id))
+        elif action in RECORD_ROUTES:
+            self.education_records_action(session, chat_id, user_id, state, classroom, action, values)
         elif action in ATTENDANCE_ROUTES:
             self.education_attendance_action(session, chat_id, user_id, state, admin, classroom, action, values)
         elif action in HOMEWORK_ROUTES:
@@ -291,6 +321,15 @@ class EducationMixin(EducationAdminMixin, EducationAttendanceMixin, EducationHom
             self.education_family_preview(session, chat_id, state, data, text)
         elif operation == "followup":
             self.education_followup_form(session, chat_id, state, data, text)
+        elif operation in ("behavior", "early"):
+            if len(text) > 600 or excel.INVALID_XLSX_TEXT.search(text):
+                self.say(session, chat_id, "توضیح معتبر و حداکثر ۶۰۰ نویسه بفرستید.")
+                return
+            student_id = data["student_id"]
+            self.education_preview(session, chat_id, state, operation, f"این مورد ثبت شود؟\n{text}",
+                                   f"ed:{operation}view:{classroom_id}:{student_id}:0",
+                                   classroom_id=classroom_id, student_id=student_id,
+                                   day=excel.today()[0].isoformat(), body=text)
         else:
             self.education_homework_form(session, chat_id, state, data, text)
 
@@ -311,6 +350,12 @@ class EducationMixin(EducationAdminMixin, EducationAttendanceMixin, EducationHom
         elif operation in ("roll", "followup", "resolve"):
             if not self.education_attendance_commit(session, chat_id, user_id, data):
                 return
+        elif operation in ("behavior", "early"):
+            if active_member(session, classroom_id, data["student_id"]) is None:
+                self.say(session, chat_id, "دانش‌آموز دیگر عضو فعال کلاس نیست.")
+                return
+            session.add(StudentObservation(classroom_id=classroom_id, student_id=data["student_id"], actor_id=user_id,
+                                           kind=operation, day=date.fromisoformat(data["day"]), body=data["body"]))
         elif not self.education_homework_commit(session, chat_id, user_id, data):
             return
         self.audit(session, user_id, f"education_{operation}", classroom_id=classroom_id)

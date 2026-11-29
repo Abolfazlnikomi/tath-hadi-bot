@@ -38,6 +38,7 @@ class MentorMeeting(Base):
 
 class MeetingStageFields:
     response: Mapped[str | None] = mapped_column(String(3))
+    response_reason: Mapped[str | None] = mapped_column(String(600))
     responded_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     delivered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 

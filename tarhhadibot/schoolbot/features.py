@@ -2,16 +2,19 @@ from .models import Setting
 
 
 COINS_ADMIN_BUTTON = "🪙 امتیازات"
-COINS_STUDENT_BUTTON = "🪙 سکه‌های هادی"
+COINS_STUDENT_BUTTON = "🥇 سکه هادی"
 REMINDER_BUTTON = "🔔 یادآوری هوشمند"
-CONSULTATION_BUTTON = "🗓 مشاوره"
+CONSULTATION_BUTTON = "👥💬 مشاوره"
 DISCOUNTS_ADMIN_BUTTON = "🎁 مدیریت تخفیف‌ها"
-MY_CLASSES_BUTTON = "🏫 کلاس‌های من"
+MY_CLASSES_BUTTON = "🏫 کلاس من"
+ATTENDANCE_BUTTON = "📋 حضور و غیاب"
+CONTACT_BUTTON = "☎️ ارتباط با ما"
+STUDENT_MEETING_BUTTON = "📅 جلسات دانش‌آموز"
 HOMEWORK_BUTTON = "📚 تکالیف من"
 
 
 FEATURES = {
-    "students": "مدیریت و بارگذاری کاربران",
+    "students": "مدیریت و بارگذاری دانش‌آموز",
     "my_classes": "کلاس‌های من",
     "student_homework": "تکالیف من",
     "consultations": "مشاوره",
@@ -25,6 +28,10 @@ FEATURES = {
     "meetings": "جلسات و یادآوری",
     "coins": "امتیازات و سکه‌های هادی",
     "reminders": "یادآوری هوشمند",
+    "behavior": "ثبت رفتار دانش‌آموز",
+    "early": "ثبت زود رفتن",
+    "attendance_history": "حضور و غیاب و غایبان هفته قبل",
+    "attendance_staff": "دسترسی مسئولان حضور و غیاب",
 }
 
 TEXT_FEATURES = {
@@ -46,6 +53,9 @@ TEXT_FEATURES = {
     COINS_STUDENT_BUTTON: "coins",
     REMINDER_BUTTON: "reminders",
     CONSULTATION_BUTTON: "consultations",
+    ATTENDANCE_BUTTON: "attendance",
+    CONTACT_BUTTON: "contacts",
+    STUDENT_MEETING_BUTTON: "meetings",
 }
 
 

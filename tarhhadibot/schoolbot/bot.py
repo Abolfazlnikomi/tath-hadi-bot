@@ -10,11 +10,14 @@ from .api import BaleError
 from .coins import CoinsMixin
 from .consultations import ConsultationsMixin
 from .education import EducationMixin
-from .education_access import ID_MAX, MENTOR_ADMIN, MENTOR_PANEL, bound_student, identifiers, mentor_active
+from .education_access import (
+    ATTENDANCE_STAFF_BUTTON, ID_MAX, MENTOR_ADMIN, MENTOR_PANEL, attendance_only, bound_student, identifiers, mentor_active,
+)
 from .education_models import GuardianAccount
 from .features import (
-    COINS_ADMIN_BUTTON, COINS_STUDENT_BUTTON, CONSULTATION_BUTTON, DISCOUNTS_ADMIN_BUTTON, FEATURES, HOMEWORK_BUTTON,
-    MY_CLASSES_BUTTON, REMINDER_BUTTON, TEXT_FEATURES, callback_features, enabled, state_features,
+    ATTENDANCE_BUTTON, COINS_ADMIN_BUTTON, COINS_STUDENT_BUTTON, CONSULTATION_BUTTON, CONTACT_BUTTON,
+    DISCOUNTS_ADMIN_BUTTON, FEATURES, HOMEWORK_BUTTON, MY_CLASSES_BUTTON, REMINDER_BUTTON, STUDENT_MEETING_BUTTON,
+    TEXT_FEATURES, callback_features, enabled, state_features,
 )
 from .meetings import MeetingsMixin
 from .mentor_registration import MentorRegistrationMixin
@@ -32,6 +35,10 @@ from .service import (
 
 REFRESH_BUTTON = "🔄 به‌روزرسانی بات"
 STUDENT_LOGIN_PHONES = {"student_login_father": "پدر", "student_login_mother": "مادر"}
+STUDENT_LOGIN_FIELDS = {"student_login_grade": ("پایهٔ تحصیلی", 40), "student_login_school": ("نام مدرسه", 200)}
+STUDENT_LOGIN_MODES = STUDENT_LOGIN_PHONES.keys() | STUDENT_LOGIN_FIELDS.keys()
+STUDENT_ALIASES = {"🪙 سکه‌های هادی": COINS_STUDENT_BUTTON, "🗓 مشاوره": CONSULTATION_BUTTON,
+                   "🏫 کلاس‌های من": MY_CLASSES_BUTTON, "📋 حضور و غیاب من": ATTENDANCE_BUTTON}
 STUDENT_ID_PROMPT = "لطفاً کد ملی ۱۰ رقمی خود را ارسال کنید."
 ARCHIVED_STUDENTS_BUTTON = ("پرونده‌های غیرفعال و قدیمی", "archived_students:0")
 ADMIN_SETTINGS_BUTTON = "⚙️ تنظیمات و دسترسی‌ها"
@@ -50,13 +57,11 @@ def is_refresh(text):
     return text == "/refresh" or compact in {"بهروزرسانی", "بروزرسانی", "بهروزرسانیبات", "بروزرسانیبات"}
 
 STUDENT_MENU = [
-    ["📋 حضور و غیاب من", MY_CLASSES_BUTTON],
-    ["📝 ثبت عدم حضور", "🎁 تخفیف‌های من"],
-    ["☎️ راه‌های ارتباطی"],
-    [COINS_STUDENT_BUTTON],
-    [HOMEWORK_BUTTON],
-    [CONSULTATION_BUTTON],
+    [MY_CLASSES_BUTTON, ATTENDANCE_BUTTON],
+    ["📝 ثبت عدم حضور", COINS_STUDENT_BUTTON],
+    [HOMEWORK_BUTTON, CONSULTATION_BUTTON],
     ["📅 جلسات من", REFRESH_BUTTON],
+    [CONTACT_BUTTON, "🎁 تخفیف‌های من"],
 ]
 ADMIN_MENU = [
     ["🏫 کلاس‌ها", "➕ ایجاد کلاس"],
@@ -119,7 +124,7 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
     def menu(self, session, admin=False, user_id=None):
         markup = reply(admin)
         if not admin and user_id is not None and mentor_active(session, user_id):
-            markup["keyboard"].extend(self.mentor_menu(session)["keyboard"][:1])
+            markup["keyboard"].extend(self.mentor_menu(session, user_id)["keyboard"][:1])
         markup["keyboard"] = [
             [button for button in row if enabled(session, TEXT_FEATURES.get(button["text"], ""))]
             for row in markup["keyboard"]
@@ -133,9 +138,10 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
             return {"remove_keyboard": True}
         return markup
 
-    def mentor_menu(self, session):
-        row = [{"text": MENTOR_PANEL}]
-        if enabled(session, "meetings"):
+    def mentor_menu(self, session, user_id=None):
+        restricted = attendance_only(session, user_id)
+        row = [{"text": ATTENDANCE_STAFF_BUTTON if restricted else MENTOR_PANEL}]
+        if not restricted and enabled(session, "meetings"):
             row.append({"text": MENTOR_MEETING_BUTTON})
         return {"keyboard": [row, [{"text": REFRESH_BUTTON}, {"text": "لغو"}]], "resize_keyboard": True}
 
@@ -232,6 +238,7 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
         if type(user_id) is not int or type(chat_id) is not int or chat.get("type") != "private":
             return
         admin = is_admin(session, user_id, self.config.admin_id)
+        attendance_staff = not admin and attendance_only(session, user_id)
         if user_id == self.config.admin_id:
             setting = session.get(Setting, "admin_chat_id")
             if setting:
@@ -255,8 +262,14 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
             data = callback.get("data")
             if not isinstance(data, str) or not data:
                 return
-            if not admin and state.data.get("mode") in STUDENT_LOGIN_PHONES:
+            if attendance_staff and not data.startswith("ed:"):
+                self.say(session, chat_id, "این حساب فقط به پنل حضور و غیاب دسترسی دارد.")
+                return
+            if not admin and state.data.get("mode") in STUDENT_LOGIN_MODES:
                 self.student_phone_prompt(session, chat_id, state.data["mode"])
+                return
+            if state.data.get("mode") == "rsvp_reason" and not data.startswith(("mr:", "pf:r:", "mf:r:")):
+                self.say(session, chat_id, "ابتدا علت عدم حضور را بنویسید.")
                 return
             if data.startswith("ed:"):
                 self.education_callback(session, chat_id, user_id, state, admin, data)
@@ -280,7 +293,7 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
                 self.registered_participant(session, chat_id, user_id, data)
                 return
             # کال‌بک‌های مربوط به ثبت عدم حضور توسط دانش‌آموز دسترسی ادمین نمی‌خواهند
-            if data.startswith("absence_cls:") or (data.startswith("confirm:") and state.data.get("mode") == "confirm_absence") or (data == "cancel" and not admin):
+            if data.startswith(("absence_cls:", "absence_day:")) or (data.startswith("confirm:") and state.data.get("mode") == "confirm_absence") or (data == "cancel" and not admin):
                 self.student_callback(session, chat_id, user_id, state, data)
                 return
             if not admin:
@@ -308,12 +321,30 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
                      {"remove_keyboard": True})
             return
         text = raw_text.strip() if isinstance(raw_text, str) else ""
+        text = STUDENT_ALIASES.get(text, text)
         if text.split(maxsplit=1)[:1] == ["/start"]:
             text = "/start"
         if text == "/id":
             self.say(session, chat_id, f"شناسه عددی حساب شما: {user_id}")
             return
-        if not admin and state.data.get("mode") in STUDENT_LOGIN_PHONES:
+        if attendance_staff:
+            if not mentor_active(session, user_id):
+                self.say(session, chat_id, "دسترسی مسئول حضور و غیاب غیرفعال است.", {"remove_keyboard": True})
+            elif text in (ATTENDANCE_STAFF_BUTTON, MENTOR_PANEL, "/attendance"):
+                self.education_classes(session, chat_id, user_id, state, False)
+            elif text in ("/start", "/cancel", "لغو", "منوی اصلی") or is_refresh(text):
+                self.set_state(state)
+                self.say(session, chat_id, "برای انتخاب کلاس، پنل حضور و غیاب را باز کنید.", self.mentor_menu(session, user_id))
+            elif state.data.get("mode", "").startswith("education_"):
+                self.education_message(session, chat_id, user_id, state, False, text)
+            else:
+                self.say(session, chat_id, "این حساب فقط به پنل حضور و غیاب دسترسی دارد.", self.mentor_menu(session, user_id))
+            return
+        if state.data.get("mode") == "rsvp_reason":
+            reason = "" if is_refresh(text) or text in TEXT_FEATURES or text in (PARENT_BUTTON, MENTOR_MEETING_BUTTON) else text
+            self.meeting_reason(session, chat_id, user_id, state, reason)
+            return
+        if not admin and state.data.get("mode") in STUDENT_LOGIN_MODES:
             if text in ("/start", "/cancel", "لغو", "منوی اصلی"):
                 self.set_state(state)
                 self.say(session, chat_id, STUDENT_ID_PROMPT, {"remove_keyboard": True})
@@ -337,6 +368,17 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
             else:
                 self.parent_meeting_participant(session, chat_id, user_id, "pf:list:0")
             return
+        if not admin and text in ("📅 جلسات من", STUDENT_MEETING_BUTTON):
+            if not self.allow(session, chat_id, ["meetings"]):
+                return
+            self.set_state(state)
+            if text == STUDENT_MEETING_BUTTON:
+                self.registered_participant(session, chat_id, user_id, "my:page:0")
+            else:
+                self.say(session, chat_id, "نوع جلسه را انتخاب کنید.", inline([
+                    [(PARENT_BUTTON, "pf:list:0"), (STUDENT_MEETING_BUTTON, "my:page:0")],
+                ]))
+            return
         if text in (MENTOR_MEETING_BUTTON, "/mentor_meetings"):
             if admin and text == MENTOR_MEETING_BUTTON:
                 self.parent_meeting_admin(session, chat_id, user_id, state, "mm:list:0")
@@ -352,7 +394,7 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
             self.say(session, chat_id, "کد ملی، شماره تماس و کد فعال‌سازی مربی را در یک پیام یا سه خط بفرستید.")
             return
         mentor = not admin and mentor_active(session, user_id)
-        if text == MENTOR_PANEL:
+        if text in (MENTOR_PANEL, ATTENDANCE_STAFF_BUTTON, "/attendance"):
             if admin or mentor:
                 self.education_classes(session, chat_id, user_id, state, admin)
             else:
@@ -367,8 +409,8 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
         if mentor and (is_refresh(text) or text in ("/start", "/cancel", "لغو", "منوی اصلی")):
             self.set_state(state)
             markup = (self.menu(session, user_id=user_id) if bound_student(session, user_id, chat_id) is not None
-                      else self.mentor_menu(session))
-            self.say(session, chat_id, "برای مشاهده کلاس‌ها «پنل آموزشی» را بزنید.", markup)
+                      else self.mentor_menu(session, user_id))
+            self.say(session, chat_id, "برای مشاهده کلاس‌ها، پنل خودتان را باز کنید.", markup)
             return
         if is_refresh(text):
             if not admin and session.scalar(select(Student.id).where(
@@ -400,6 +442,9 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
             return
         if state.data.get("mode", "").startswith("consultation_"):
             self.consultation_message(session, chat_id, user_id, state, text)
+            return
+        if not admin and state.data.get("mode") == "coins_adjust":
+            self.coins_admin_message(session, chat_id, user_id, state, text)
             return
         if state.data.get("mode") == "mentor_login":
             self.mentor_login(session, chat_id, user_id, state, text)
@@ -440,13 +485,25 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
                 self.say(session, chat_id, "کلاس یافت نشد.")
                 return
             self.set_state(state, mode="absence_date", classroom_id=classroom.id, classroom_title=classroom.title)
-            _, today_shamsi = excel.today()
-            self.say(
-                session, chat_id,
-                f"کلاس انتخاب شده: {classroom.title}\n\n"
-                f"لطفاً تاریخ عدم حضور را به صورت شمسی ارسال کنید (مثال: {today_shamsi})\n"
-                f"همچنین می‌توانید کلمه «امروز» یا «فردا» را ارسال فرمایید."
-            )
+            self.absence_days(session, chat_id, state)
+            return
+        if action == "absence_day" and len(parts) == 2 and parts[1] in ("2", "3"):
+            pending = state.data
+            student = bound_student(session, user_id, chat_id)
+            if pending.get("mode") != "absence_date" or not student or not self.allow(session, chat_id, ["absence"]):
+                return
+            if not session.get(Enrollment, (pending["classroom_id"], student.id)):
+                return
+            dates = pending.get("days", {})
+            chosen = dates.get(parts[1])
+            if not chosen or date.fromisoformat(chosen) < excel.today()[0]:
+                self.absence_days(session, chat_id, state)
+                return
+            day = date.fromisoformat(chosen)
+            self.set_state(state, mode="absence_reason", classroom_id=pending["classroom_id"],
+                           classroom_title=pending["classroom_title"], absence_date=chosen,
+                           jalali_date=jdatetime.date.fromgregorian(date=day).strftime("%Y/%m/%d"))
+            self.say(session, chat_id, "علت عدم حضور را بنویسید (برای علت اختیاری، «-» بفرستید):")
             return
         if action == "confirm":
             if len(parts) != 2 or parts[1] != state.data.get("nonce"):
@@ -479,8 +536,19 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
                     self.menu(session, False, user_id)
                 )
 
+    def absence_days(self, session, chat_id, state):
+        today, _ = excel.today()
+        days = {str(weekday): today + timedelta(days=(weekday - today.weekday()) % 7) for weekday in (2, 3)}
+        self.set_state(state, **{**state.data, "days": {key: value.isoformat() for key, value in days.items()}})
+        rows = [[(f"{label} | {jdatetime.date.fromgregorian(date=days[key]):%Y/%m/%d}", f"absence_day:{key}")
+                 for key, label in (("2", "چهارشنبه"), ("3", "پنجشنبه"))]]
+        self.say(session, chat_id, f"تاریخ عدم حضور در «{state.data['classroom_title']}» را انتخاب کنید.",
+                 inline(rows + [[("لغو", "cancel")]]))
+
     def student_phone_prompt(self, session, chat_id, mode, error=None):
-        prompt = f"لطفاً شماره تماس {STUDENT_LOGIN_PHONES[mode]} را ارسال کنید."
+        label = (f"شماره تماس فعال {STUDENT_LOGIN_PHONES[mode]}" if mode in STUDENT_LOGIN_PHONES
+                 else STUDENT_LOGIN_FIELDS[mode][0])
+        prompt = f"لطفاً {label} را ارسال کنید."
         self.say(session, chat_id, f"{error}\n{prompt}" if error else prompt, {"remove_keyboard": True})
 
     def student_login_phone(self, session, chat_id, user_id, state, text):
@@ -488,14 +556,24 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
         mode = pending["mode"]
         if pending["chat_id"] != chat_id:
             return
-        try:
-            phone = excel.phone_number(excel.normalize(text))
-        except ValueError as error:
-            self.student_phone_prompt(session, chat_id, mode, str(error))
+        if mode in STUDENT_LOGIN_PHONES:
+            try:
+                phone = excel.phone_number(excel.normalize(text))
+            except ValueError as error:
+                self.student_phone_prompt(session, chat_id, mode, str(error))
+                return
+            field, next_mode = (("father_phone", "student_login_mother") if mode == "student_login_father"
+                                else ("mother_phone", "student_login_grade"))
+            self.set_state(state, **{**pending, "mode": next_mode, field: phone})
+            self.student_phone_prompt(session, chat_id, next_mode)
             return
-        if mode == "student_login_father":
-            self.set_state(state, **{**pending, "mode": "student_login_mother", "father_phone": phone})
-            self.student_phone_prompt(session, chat_id, "student_login_mother")
+        label, limit = STUDENT_LOGIN_FIELDS[mode]
+        if not 1 <= len(text) <= limit or text.startswith("/") or text == "-" or len(text.splitlines()) != 1 or excel.INVALID_XLSX_TEXT.search(text):
+            self.student_phone_prompt(session, chat_id, mode, f"{label} را در یک خط، حداکثر {limit} نویسه بنویسید.")
+            return
+        if mode == "student_login_grade":
+            self.set_state(state, **{**pending, "mode": "student_login_school", "grade": text})
+            self.student_phone_prompt(session, chat_id, "student_login_school")
             return
 
         student = session.scalar(select(Student).where(
@@ -512,7 +590,8 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
             self.say(session, chat_id, "این کد ملی یا حساب قبلاً متصل شده است؛ لطفاً با مدیریت تماس بگیرید.")
             return
         student.father_phone = pending["father_phone"]
-        student.mother_phone = phone
+        student.mother_phone = pending["mother_phone"]
+        student.grade, student.school = pending["grade"], text
         student.bale_user_id = user_id
         student.chat_id = chat_id
         throttle = session.get(LoginThrottle, user_id)
@@ -559,42 +638,10 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
                 self.set_state(state)
                 self.coins_balance(session, chat_id, student.id)
             return
-        if text == "📅 جلسات من":
-            self.set_state(state)
-            if student.chat_id == chat_id:
-                self.meeting_list(session, chat_id, student=student)
-            return
         mode = state.data.get("mode")
         if mode == "absence_date":
-            clean_date = excel.normalize(text).replace("-", "/").strip()
-            target_gregorian = None
-            if clean_date in ("امروز", "فردا"):
-                today, _ = excel.today()
-                target_gregorian = today + timedelta(days=1 if clean_date == "فردا" else 0)
-                jalali_str = jdatetime.date.fromgregorian(date=target_gregorian).strftime("%Y/%m/%d")
-            else:
-                parts = clean_date.split("/")
-                if len(parts) == 3 and all(p.isdigit() for p in parts):
-                    try:
-                        y, m, d = int(parts[0]), int(parts[1]), int(parts[2])
-                        j_d = jdatetime.date(y, m, d)
-                        target_gregorian = j_d.togregorian()
-                        jalali_str = j_d.strftime("%Y/%m/%d")
-                    except (ValueError, OverflowError):
-                        pass
-            if not target_gregorian:
-                self.say(session, chat_id, "فرمت تاریخ نامعتبر است. لطفاً به صورت نمونه (مثلاً 1403/08/15) یا عبارت «امروز» یا «فردا» ارسال کنید.")
-                return
-
-            self.set_state(
-                state,
-                mode="absence_reason",
-                classroom_id=state.data["classroom_id"],
-                classroom_title=state.data["classroom_title"],
-                absence_date=target_gregorian.isoformat(),
-                jalali_date=jalali_str,
-            )
-            self.say(session, chat_id, "علت عدم حضور را بنویسید (در صورت تمایل به خالی ماندن، کاراکتر «-» را بفرستید):")
+            if self.allow(session, chat_id, ["absence"]):
+                self.absence_days(session, chat_id, state)
             return
 
         elif mode == "absence_reason":
@@ -653,7 +700,7 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
             rows.append([("لغو", "cancel")])
             self.set_state(state)
             self.say(session, chat_id, "کلاسی را که قصد ثبت عدم حضور در آن دارید انتخاب کنید:", inline(rows))
-        elif text == "📋 حضور و غیاب من":
+        elif text == ATTENDANCE_BUTTON:
             records = session.execute(select(Attendance, Classroom.title).join(
                 Classroom, Classroom.id == Attendance.classroom_id,
             ).where(Attendance.student_id == student.id).order_by(
@@ -678,7 +725,7 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
             output = "\n\n".join(f"{scope}\n{value_label}: {item.code}\n{item.description}" for item, scope in entries)
             empty = "تخفیفی برای شما ثبت نشده است." if title == "تخفیف‌ها" else f"در بخش «{title}» رکوردی برای شما ثبت نشده است."
             self.say(session, chat_id, (f"{title}\n\n" + output) if output else empty)
-        elif text == "☎️ راه‌های ارتباطی":
+        elif text in (CONTACT_BUTTON, "☎️ راه‌های ارتباطی"):
             self.contacts(session, chat_id)
         else:
             self.home(session, chat_id, False)
@@ -708,14 +755,15 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
             [("ویرایش نام کلاس", f"rename:{identifier}")],
             [("👨‍🏫 ویرایش استاد", f"edit_instructor:{identifier}"), ("⏰ ویرایش زمان", f"edit_schedule:{identifier}")],
             [("📍 ویرایش مکان/آدرس", f"edit_location:{identifier}")],
-            [("نمونه کاربران", f"template:students:{identifier}"), ("لیست فعلی", f"export:students:{identifier}")],
-            [("بارگذاری کاربران", f"upload:students:{identifier}")],
+            [("نفرات جدید", f"template:students:{identifier}"), ("لیست فعلی", f"export:students:{identifier}")],
+            [("بارگذاری دانش‌آموز", f"upload:students:{identifier}")],
             [("اکسل حضور و غیاب امروز", f"export:attendance:{identifier}")],
             [("بارگذاری حضور و غیاب", f"upload:attendance:{identifier}")],
-            [("ثبت / ویرایش حضور و غیاب", f"ed:attendance:{identifier}")] if enabled(session, "attendance") else [],
+            [("حضور و غیاب امروز", f"ed:roll:{identifier}"), ("منوی حضور و غیاب", f"ed:attendance:{identifier}:0")]
+            if enabled(session, "attendance") else [],
             [(f"🎁 مدیریت {title}", f"discount_class:{identifier}")],
             [(f"ثبت رکورد در {title}", f"record:{identifier}")],
-            [("🪙 ثبت سکه", f"coins:categories:{identifier}:0"),
+            [("🥇 مدیریت سکه", f"coins:class:{identifier}"),
              ("📥 اکسل سکه‌ها", f"coins:report:{identifier}")],
             [("🎓 پنل آموزشی کلاس", f"ed:class:{identifier}")],
             [("ارسال پیام به کلاس", f"broadcast:{identifier}")],
@@ -832,7 +880,7 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
             self.set_state(state)
             return
         if mode and mode.startswith("coins_"):
-            self.coins_admin_message(session, chat_id, user_id, state, text)
+            self.coins_admin_message(session, chat_id, user_id, state, text, message)
             return
         if mode == "admin_add":
             if user_id != self.config.admin_id:
@@ -1398,7 +1446,7 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
             elif kind == "students":
                 roster = members(session, classroom_id, include_inactive=True)
                 rows = [(student.full_name, student.national_id, student.phone,
-                         student.father_phone, student.mother_phone) for student in roster]
+                         student.father_phone, student.mother_phone, student.grade, student.school) for student in roster]
             elif kind == "attendance":
                 roster = members(session, classroom_id)
                 statuses = {item.student_id: item.status for item in session.scalars(select(Attendance).where(
@@ -1410,7 +1458,7 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
         except excel.ExcelError as error:
             self.say(session, chat_id, f"فایل ساخته نشد: {error}")
             return
-        optional_phones = "\nدر فایل کاربران فقط نام و کد ملی الزامی‌اند؛ هر سه شماره تماس اختیاری‌اند." if kind == "students" else ""
+        optional_phones = "\nدر فایل دانش‌آموزان فقط نام و کد ملی الزامی‌اند؛ شماره تماس، پایه و مدرسه اختیاری‌اند." if kind == "students" else ""
         discount_help = ("\nفقط ستون کد و توضیحات را تکمیل کنید. ردیف بدون کد و توضیحات نادیده گرفته می‌شود."
                          "\nکد ملی و کد تخفیف را به صورت Text نگه دارید." if kind == "discounts" else "")
         scope_label = "سراسری | مستقل از کلاس" if classroom_id is None else f"کلاس {classroom_id}"

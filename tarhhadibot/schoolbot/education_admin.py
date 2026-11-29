@@ -7,7 +7,7 @@ from .models import Attendance, Classroom, Student
 
 
 ADMIN_ROUTES = {
-    "manage", "add", "uploadmentor", "mentor", "active", "assign", "mclass", "perm", "unassign",
+    "manage", "add", "addattendance", "uploadmentor", "mentor", "active", "assign", "mclass", "perm", "unassign",
     "guardians", "guardian", "glink", "gunlink", "familylog", "familyview", "referralqueue",
 }
 
@@ -15,7 +15,7 @@ ADMIN_ROUTES = {
 class EducationAdminMixin:
     def education_admin_action(self, session, chat_id, user_id, state, action, args):
         limits = {
-            "manage": (ID_MAX,), "add": (), "uploadmentor": (), "mentor": (USER_MAX,), "active": (USER_MAX, 1),
+            "manage": (ID_MAX,), "add": (), "addattendance": (), "uploadmentor": (), "mentor": (USER_MAX,), "active": (USER_MAX, 1),
             "assign": (USER_MAX, ID_MAX), "mclass": (USER_MAX, ID_MAX),
             "perm": (USER_MAX, ID_MAX, len(PERMISSIONS) - 1, 1), "unassign": (USER_MAX, ID_MAX),
             "guardians": (ID_MAX, ID_MAX), "guardian": (ID_MAX, ID_MAX, ID_MAX),
@@ -31,8 +31,8 @@ class EducationAdminMixin:
                                 values[0], "ed:manage", "مدیریت مربیان",
                                 lambda mentor: (f"{'فعال' if mentor.active else 'غیرفعال'} | {mentor.name}",
                                                 f"ed:mentor:{mentor.user_id}"),
-                                [("➕ ثبت‌نام مربیان با اکسل", "ed:uploadmentor"), ("ثبت دستی با شناسه بله", "ed:add"), ("🎓 کلاس‌ها", "ed:classes:0"),
-                                 ("ارجاع‌های باز همه کلاس‌ها", "ed:referralqueue:0"),
+                                [("➕ ثبت‌نام مربیان با اکسل", "ed:uploadmentor"), ("ثبت دستی مربی", "ed:add"),
+                                 ("ثبت‌نام جداگانهٔ مسئول حضور و غیاب", "ed:addattendance"), ("🎓 کلاس‌ها", "ed:classes:0"),
                                  ("بازگشت به تنظیمات و دسترسی‌ها", "settings:menu")])
             return
         if action == "uploadmentor":
@@ -44,13 +44,13 @@ class EducationAdminMixin:
             self.education_page(session, chat_id, select(Attendance).join(AbsenceFollowup).where(
                 Attendance.status == "غایب", AbsenceFollowup.referred.is_(True), AbsenceFollowup.resolved.is_(False),
             ).order_by(Attendance.session_date.desc(), Attendance.id.desc()), values[0], "ed:referralqueue",
-                "ارجاع‌های باز همه کلاس‌ها",
+                "پیگیری‌های قبلی همه کلاس‌ها",
                 lambda item: (f"{session.get(Classroom, item.classroom_id).title} | {item.jalali_date}",
                               f"ed:absenceview:{item.classroom_id}:{item.id}"), [("بازگشت", "ed:manage:0")])
             return
-        if action == "add":
-            self.education_form(session, chat_id, state, "mentor_add", "نام مربی و شناسه عددی حساب بله را در دو خط بفرستید:"
-                                "\nنام و نام خانوادگی\nشناسه عددی (از دستور /id در بات)")
+        if action in ("add", "addattendance"):
+            self.education_form(session, chat_id, state, "mentor_add", "نام و شناسه عددی حساب بله را در دو خط بفرستید:"
+                                "\nنام و نام خانوادگی\nشناسه عددی (از دستور /id در بات)", attendance_only=action == "addattendance")
             return
         if action in ("guardians", "guardian", "glink", "gunlink", "familylog", "familyview"):
             self.education_guardian_admin(session, chat_id, user_id, state, action, values)
@@ -64,6 +64,7 @@ class EducationAdminMixin:
             self.audit(session, user_id, "mentor_status", mentor_id=mentor.user_id, active=mentor.active)
         if action in ("mentor", "active"):
             self.education_say(session, chat_id, f"مربی: {mentor.name}\nشناسه: {mentor.user_id}"
+                               f"\nنقش: {'مسئول حضور و غیاب' if mentor.attendance_only else 'مربی'}"
                                f"\nوضعیت: {'فعال' if mentor.active else 'غیرفعال'}", [
                 [("کلاس‌ها و مجوزها", f"ed:assign:{mentor.user_id}:0")],
                 [("غیرفعال‌کردن" if mentor.active else "فعال‌کردن", f"ed:active:{mentor.user_id}:{int(not mentor.active)}")],
@@ -90,7 +91,9 @@ class EducationAdminMixin:
                 self.audit(session, user_id, "mentor_class_remove", mentor_id=mentor.user_id, classroom_id=classroom.id)
             assignment = None
         elif action == "perm":
-            bit, label = list(PERMISSIONS.values())[values[2]]
+            permission, (bit, label) = list(PERMISSIONS.items())[values[2]]
+            if mentor.attendance_only and permission not in ("attendance", "family", "early"):
+                return
             if assignment is None:
                 self.say(session, chat_id, "ابتدا مربی را به این کلاس اختصاص دهید.")
                 return
@@ -104,7 +107,9 @@ class EducationAdminMixin:
                                    "\nمجوزها ابتدا خاموش‌اند و باید جداگانه فعال شوند.",
                                    f"ed:assign:{mentor.user_id}:0", mentor_id=mentor.user_id, classroom_id=classroom.id)
             return
-        for index, (bit, label) in enumerate(PERMISSIONS.values()):
+        for index, (permission, (bit, label)) in enumerate(PERMISSIONS.items()):
+            if mentor.attendance_only and permission not in ("attendance", "family", "early"):
+                continue
             granted = bool(assignment.permissions & bit)
             rows.append([(f"{'✅' if granted else '⛔'} {label}", f"ed:perm:{mentor.user_id}:{classroom.id}:{index}:{int(not granted)}")])
         rows.extend([[("قطع دسترسی به این کلاس", f"ed:unassign:{mentor.user_id}:{classroom.id}")],
@@ -157,9 +162,11 @@ class EducationAdminMixin:
             if not values or not values[0]:
                 self.say(session, chat_id, "نام (حداکثر ۱۰۰ نویسه) و شناسه عددی مثبت را در دو خط بفرستید.")
                 return
+            limited = data.get("attendance_only", False)
+            role = "مسئول حضور و غیاب" if limited else "مربی"
             self.education_preview(session, chat_id, state, "mentor_add",
-                                   f"«{name}» با شناسه {values[0]} به‌عنوان مربی ثبت شود؟",
-                                   "ed:manage:0", mentor_id=values[0], name=name)
+                                   f"«{name}» با شناسه {values[0]} به‌عنوان {role} ثبت شود؟",
+                                   "ed:manage:0", mentor_id=values[0], name=name, attendance_only=limited)
         else:
             values = identifiers([excel.normalize(text)], USER_MAX)
             student = active_member(session, data["classroom_id"], data["student_id"])
@@ -182,9 +189,10 @@ class EducationAdminMixin:
             if session.get(Mentor, data["mentor_id"]) is not None:
                 self.say(session, chat_id, "این حساب قبلاً ثبت شده است.")
                 return
-            session.add(Mentor(user_id=data["mentor_id"], name=data["name"]))
+            limited = data.get("attendance_only", False)
+            session.add(Mentor(user_id=data["mentor_id"], name=data["name"], attendance_only=limited))
             self.audit(session, user_id, "mentor_create", mentor_id=data["mentor_id"])
-            self.education_say(session, chat_id, "مربی ثبت شد. کلاس‌ها و مجوزها را تعیین کنید.",
+            self.education_say(session, chat_id, "حساب ثبت شد. کلاس‌ها و مجوزها را تعیین کنید.",
                                [[("کلاس‌ها و مجوزها", f"ed:assign:{data['mentor_id']}:0")]])
         elif operation == "assign":
             key = data["mentor_id"], data["classroom_id"]

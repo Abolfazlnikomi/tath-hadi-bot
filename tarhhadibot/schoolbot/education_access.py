@@ -14,11 +14,20 @@ PERMISSIONS = {
     "roster": (1, "فهرست دانش‌آموزان"),
     "reports": (2, "گزارش جلسه"),
     "attendance": (4, "حضور و غیاب و پیگیری"),
-    "homework": (8, "تکلیف و ارزیابی"),
-    "family": (16, "ارتباط با خانواده"),
+    "homework": (8, "تکلیف هفته"),
+    "family": (16, "شماره تماس ولی"),
     "coins": (32, "ثبت سکه‌های هادی"),
     "consultation": (64, "مشاوره و گزارش نوبت‌ها"),
+    "behavior": (128, "ثبت رفتار دانش‌آموز"),
+    "early": (256, "ثبت زود رفتن"),
 }
+
+ATTENDANCE_STAFF_BUTTON = "📋 پنل حضور و غیاب"
+
+
+def attendance_only(session, user_id):
+    mentor = session.get(Mentor, user_id) if user_id is not None else None
+    return mentor is not None and mentor.attendance_only
 
 
 def identifiers(args, *limits):
@@ -34,7 +43,7 @@ USER_MAX = 2**63 - 1
 
 def mentor_active(session, user_id):
     mentor = session.get(Mentor, user_id)
-    return mentor is not None and mentor.active
+    return mentor is not None and mentor.active and (not mentor.attendance_only or enabled(session, "attendance_staff"))
 
 
 def class_access(session, owner_id, user_id, classroom_id, feature=None):
@@ -44,8 +53,16 @@ def class_access(session, owner_id, user_id, classroom_id, feature=None):
         return True
     if not mentor_active(session, user_id):
         return False
+    restricted = attendance_only(session, user_id)
+    if restricted and feature not in (None, "attendance", "attendance_phone", "early"):
+        return False
     assignment = session.get(MentorClass, (user_id, classroom_id))
-    return assignment is not None and (feature is None or bool(assignment.permissions & PERMISSIONS[feature][0]))
+    key = "family" if feature == "attendance_phone" else feature
+    if (feature == "attendance_phone" or (restricted and key == "early")) and not (
+        assignment and assignment.permissions & PERMISSIONS["attendance"][0]
+    ):
+        return False
+    return assignment is not None and (key is None or bool(assignment.permissions & PERMISSIONS[key][0]))
 
 
 def class_students(classroom_id, *, include_inactive=False):
@@ -85,9 +102,14 @@ def valid_education_delivery(session, message, owner_id):
     chat_id = message.payload.get("chat_id")
     if parts[0] == "edview":
         _, actor_id, classroom_id, feature, student_id, _ = parts
-        return (feature != "attendance" or enabled(session, "attendance")) and all(
+        feature_flags = {"attendance": "attendance", "attendance_phone": "attendance", "behavior": "behavior", "early": "early",
+                         "week": "attendance_history", "xlsx": "excel"}
+        keys = feature.split("+")
+        return ("early" not in keys or enabled(session, "attendance")) and all(
+            enabled(session, feature_flags[key]) for key in keys if key in feature_flags
+        ) and all(
             class_access(session, owner_id, int(actor_id), int(classroom_id), permission or None)
-            for permission in feature.split("+")
+            for permission in keys if permission not in ("week", "xlsx")
         ) and (
             student_id == "0" or class_member(session, int(classroom_id), int(student_id)) is not None
         )

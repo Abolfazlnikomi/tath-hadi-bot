@@ -12,7 +12,7 @@ from .bot import Bot
 from .coins import valid_coin_delivery
 from .config import Config
 from .consultation_models import migrate_consultation_bookings
-from .consultations import valid_consultation_delivery
+from .consultations import valid_consultation_delivery, valid_consultation_notice
 from .education_access import valid_education_delivery
 from .features import enabled
 from .meetings import schedule_reminders, valid_delivery
@@ -64,11 +64,24 @@ class Runner:
             for column in ("father_phone", "mother_phone"):
                 if column not in student_columns:
                     connection.exec_driver_sql(f"ALTER TABLE students ADD COLUMN {column} VARCHAR(20)")
+            for column, length in (("grade", 40), ("school", 200)):
+                if column not in student_columns:
+                    connection.exec_driver_sql(f"ALTER TABLE students ADD COLUMN {column} VARCHAR({length})")
             meeting_columns = {column["name"] for column in inspect(connection).get_columns("meetings")}
             if "revision" not in meeting_columns:
                 connection.exec_driver_sql("ALTER TABLE meetings ADD COLUMN revision INTEGER NOT NULL DEFAULT 1")
             if "cancelled" not in meeting_columns:
                 connection.exec_driver_sql("ALTER TABLE meetings ADD COLUMN cancelled BOOLEAN NOT NULL DEFAULT FALSE")
+            for table in ("meeting_invites", "parent_meeting_stages", "mentor_meeting_stages"):
+                if "response_reason" not in {column["name"] for column in inspect(connection).get_columns(table)}:
+                    connection.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN response_reason VARCHAR(600)")
+            award_columns = {column["name"] for column in inspect(connection).get_columns("coin_awards")}
+            if "negative" not in award_columns:
+                connection.exec_driver_sql("ALTER TABLE coin_awards ADD COLUMN negative BOOLEAN NOT NULL DEFAULT FALSE")
+            if "reason" not in award_columns:
+                connection.exec_driver_sql("ALTER TABLE coin_awards ADD COLUMN reason VARCHAR(600)")
+            if "attendance_only" not in {column["name"] for column in inspect(connection).get_columns("mentors")}:
+                connection.exec_driver_sql("ALTER TABLE mentors ADD COLUMN attendance_only BOOLEAN NOT NULL DEFAULT FALSE")
             with self.sessions(bind=connection) as session, session.begin():
                 version = session.get(Setting, "schema_version")
                 if version is None:
@@ -163,6 +176,10 @@ class Runner:
                     or (key.startswith("coins:") and not valid_coin_delivery(session, message))
                     or (key.startswith("sr:") and not valid_reminder_delivery(session, message, utcnow(), self.config.admin_id))
                     or (key.startswith("csreport:") and not valid_consultation_delivery(session, message, self.config.admin_id))
+                    or (key.startswith("csnotice:") and not valid_consultation_notice(session, message, self.config.admin_id))
+                    or (key.startswith("edweekly:") and not (
+                        is_admin(session, int(key.split(":")[1]), self.config.admin_id)
+                        and all(enabled(session, flag) for flag in ("attendance", "attendance_history", "excel"))))
                     or (key.startswith(("edview:", "edfamily:", "edfeedback:"))
                         and not valid_education_delivery(session, message, self.config.admin_id))):
                 message.status = "expired"
