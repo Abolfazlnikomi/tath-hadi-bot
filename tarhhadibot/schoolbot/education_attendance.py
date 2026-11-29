@@ -10,7 +10,7 @@ from .education_records import previous_week
 from .features import enabled
 from .models import Attendance, Enrollment, Student
 from .preferences import is_admin
-from .service import apply_import, members
+from .service import TEHRAN, apply_import, delay_label, members
 
 
 ATTENDANCE_ROUTES = {
@@ -18,6 +18,7 @@ ATTENDANCE_ROUTES = {
     "rollhistory": ("attendance", 2), "rollday": ("attendance", 2),
     "absences": ("attendance", 2), "referrals": ("attendance", 2),
     "absenceview": ("attendance", 2), "followup": ("attendance", 2), "resolve": ("attendance", 2),
+    "lateexport": ("attendance", 1),
 }
 ROLL_SIZE = 8
 
@@ -52,11 +53,30 @@ class EducationAttendanceMixin:
                 rows.append([("ویرایش حضور و غیاب هفته قبل", f"ed:rollhistory:{classroom_id}:0"),
                              ("غایبان هفته قبل", f"ed:weekabsent:{classroom_id}:0")])
             rows.append([("غیبت‌های ثبت‌شده", f"ed:absences:{classroom_id}:0")])
+            if enabled(session, "excel"):
+                rows.append([("📥 اکسل تأخیرهای کلاس", f"ed:lateexport:{classroom_id}")])
             if enabled(session, "early") and class_access(session, self.config.admin_id, user_id, classroom_id, "early"):
                 rows.append([("زود رفتن", f"ed:early:{classroom_id}:0")])
             if class_access(session, self.config.admin_id, user_id, classroom_id, "attendance_phone"):
                 rows.append([("شماره تماس ولی", f"ed:attendancephone:{classroom_id}:0")])
             self.education_say(session, chat_id, "حضور و غیاب و پیگیری", rows + [[("بازگشت", f"ed:class:{classroom_id}")]], scope)
+            return
+        if action == "lateexport":
+            if not self.allow(session, chat_id, ["excel"]):
+                return
+            from .meetings import utc
+
+            query = select(Attendance, Student).join(Student, Student.id == Attendance.student_id).where(
+                Attendance.classroom_id == classroom_id, Attendance.late_seconds.is_not(None),
+            ).order_by(Attendance.session_date.desc(), Student.full_name, Student.id)
+            if not admin:
+                query = query.join(Enrollment, (Enrollment.student_id == Student.id) & (Enrollment.classroom_id == classroom_id))
+            rows = ((student.national_id, student.full_name, item.jalali_date,
+                     utc(item.absence_marked_at).astimezone(TEHRAN).strftime("%H:%M:%S"),
+                     utc(item.updated_at).astimezone(TEHRAN).strftime("%H:%M:%S"), delay_label(item.late_seconds))
+                    for item, student in session.execute(query))
+            self.education_report_document(session, chat_id, user_id, classroom_id, "attendance", "late_attendance", rows,
+                                           f"late-attendance-{classroom_id}.xlsx", f"تأخیرهای کلاس «{classroom.title}»")
             return
         if action in ("rollhistory", "rollday") and not self.allow(session, chat_id, ["attendance_history"]):
             return

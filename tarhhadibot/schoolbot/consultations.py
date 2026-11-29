@@ -125,25 +125,27 @@ def valid_consultation_delivery(session, message, owner_id):
             and class_access(session, owner_id, int(actor_id), consultation.classroom_id, "consultation"))
 
 
-def consultation_guardians(classroom_id=None):
-    query = select(GuardianAccount.user_id, GuardianAccount.chat_id, Student.id).join(
-        GuardianLink, GuardianLink.guardian_id == GuardianAccount.user_id,
-    ).join(Student, Student.id == GuardianLink.student_id).where(
-        GuardianAccount.chat_id.is_not(None), Student.active.is_(True),
-    )
+def consultation_roster(classroom_id=None):
+    query = select(Student).where(Student.active.is_(True))
     return query if classroom_id is None else query.join(Enrollment).where(Enrollment.classroom_id == classroom_id)
 
 
 def valid_consultation_notice(session, message, owner_id):
-    _, actor, room, guardian, student, _ = message.dedupe_key.split(":")
-    actor, room, guardian, student = map(int, (actor, room, guardian, student))
+    _, actor, room, recipient, student_id, *route = message.dedupe_key.split(":")
+    actor, room, recipient, student_id = map(int, (actor, room, recipient, student_id))
     if not enabled(session, "consultations") or not (
         class_access(session, owner_id, actor, room, "consultation") if room else is_admin(session, actor, owner_id)
     ):
         return False
-    return session.execute(consultation_guardians(room or None).where(
-        GuardianAccount.user_id == guardian, GuardianAccount.chat_id == message.payload.get("chat_id"), Student.id == student,
-    ).limit(1)).first() is not None
+    student = session.scalar(consultation_roster(room or None).where(Student.id == student_id))
+    if student is None:
+        return False
+    chat_id = message.payload.get("chat_id")
+    if route[0] == "student":
+        return student.bale_user_id == recipient and student.chat_id == chat_id
+    guardian = session.get(GuardianAccount, recipient)
+    return (guardian is not None and guardian.chat_id == chat_id
+            and session.get(GuardianLink, (student_id, recipient)) is not None)
 
 
 class ConsultationsMixin:
@@ -230,15 +232,19 @@ class ConsultationsMixin:
                 targets = self.consultation_notice_targets(session, draft["classroom_id"], pending["codes"])
                 self.set_state(state)
                 nonce = secrets.token_hex(8)
-                for guardian, (recipient, student_id) in targets.items():
+                if targets != pending.get("targets"):
+                    self.say(session, chat_id, "حساب‌های گیرنده تغییر کردند. پیش‌نمایش جدید را بررسی کنید.")
+                    self.consultation_notice_preview(session, chat_id, state, draft, pending["codes"])
+                    return
+                for recipient, target_chat, student_id, account_type in targets:
                     item_id = draft["consultation_id"]
-                    payload = {"chat_id": recipient, "text": "مشاوره\n\n" + draft["body"]}
+                    payload = {"chat_id": target_chat, "text": "مشاوره\n\n" + draft["body"]}
                     if item_id:
                         payload["reply_markup"] = keyboard([[("مشاهده و رزرو نوبت", f"cf:slots:{item_id}:0")]])
                     session.add(Outbox(method="sendMessage", payload=payload,
-                                       dedupe_key=f"csnotice:{user_id}:{draft['classroom_id']}:{guardian}:{student_id}:{nonce}"))
+                                       dedupe_key=f"csnotice:{user_id}:{draft['classroom_id']}:{recipient}:{student_id}:{account_type}:{nonce}"))
                 self.audit(session, user_id, "consultation_notice", classroom_id=draft["classroom_id"], recipients=len(targets))
-                self.say(session, chat_id, f"پیام برای {len(targets)} حساب ولی در صف ارسال قرار گرفت.")
+                self.say(session, chat_id, f"پیام مشاوره برای {len(targets)} حساب در صف ارسال قرار گرفت.")
             return
         if not admin:
             self.say(session, chat_id, "فقط ادمین می‌تواند مشاوره تعریف کند.")
@@ -335,20 +341,43 @@ class ConsultationsMixin:
 
     @staticmethod
     def consultation_notice_targets(session, room, codes):
-        query = consultation_guardians(room or None)
+        query = consultation_roster(room or None)
         if codes is not None:
             query = query.where(Student.national_id.in_(codes))
-        return {guardian: (chat_id, student) for guardian, chat_id, student in session.execute(query.order_by(Student.id))}
+        students = list(session.scalars(query.order_by(Student.id)))
+        groups = {student.id: student.id for student in students}
+
+        def root(student_id):
+            while groups[student_id] != student_id:
+                groups[student_id] = groups[groups[student_id]]
+                student_id = groups[student_id]
+            return student_id
+
+        links = list(session.execute(select(GuardianLink.student_id, GuardianLink.guardian_id, GuardianAccount.chat_id)
+                                     .join(GuardianAccount).where(GuardianLink.student_id.in_(query.with_only_columns(Student.id)))
+                                     .order_by(GuardianLink.student_id, GuardianLink.guardian_id)))
+        anchors = {}
+        for student_id, guardian_id, _ in links:
+            prior = anchors.setdefault(guardian_id, student_id)
+            groups[root(student_id)] = root(prior)
+        selected = {}
+        for student in students:
+            if student.bale_user_id is not None and student.chat_id is not None:
+                selected.setdefault(root(student.id), [student.bale_user_id, student.chat_id, student.id, "student"])
+        for student_id, guardian_id, chat_id in links:
+            if chat_id is not None:
+                selected.setdefault(root(student_id), [guardian_id, chat_id, student_id, "guardian"])
+        return sorted({item[1]: item for item in selected.values()}.values())
 
     def consultation_notice_preview(self, session, chat_id, state, draft, codes):
-        count = len(self.consultation_notice_targets(session, draft["classroom_id"], codes))
-        if not count:
-            self.say(session, chat_id, "برای این انتخاب هیچ حساب ولیِ متصلی پیدا نشد.")
+        targets = self.consultation_notice_targets(session, draft["classroom_id"], codes)
+        if not targets:
+            self.say(session, chat_id, "برای این انتخاب هیچ حساب متصل دانش‌آموز یا ولی پیدا نشد. اتصال یکی کافی است.")
             self.consultation_notice_audience(session, chat_id, state, draft)
             return
         nonce = secrets.token_hex(8)
-        self.set_state(state, mode="consultation_notice_confirm", draft=draft, nonce=nonce, codes=codes)
-        self.say(session, chat_id, f"ارسال به {count} حساب ولی تأیید شود؟\n\n{draft['body']}",
+        self.set_state(state, mode="consultation_notice_confirm", draft=draft, nonce=nonce, codes=codes, targets=targets)
+        self.say(session, chat_id, f"ارسال به {len(targets)} حساب دانش‌آموز یا ولی تأیید شود؟\n\n{draft['body']}",
                  keyboard([[("تأیید ارسال", f"cs:noticesend:{nonce}"), ("لغو", "cs:cancel")]]))
 
     def consultation_notice_message(self, session, chat_id, user_id, state, text):
@@ -396,7 +425,7 @@ class ConsultationsMixin:
         guardian = account is not None and account.chat_id == chat_id
         student = bound_student(session, user_id, chat_id)
         if not guardian and student is None:
-            self.say(session, chat_id, "برای رزرو مشاوره، ابتدا با حساب دانش‌آموز وارد بات شوید.")
+            self.say(session, chat_id, "برای رزرو کافی است با حساب دانش‌آموز وارد شوید یا از حساب ولیِ متصل استفاده کنید.")
             return
         _, action, *args = data.split(":")
         now = utcnow()

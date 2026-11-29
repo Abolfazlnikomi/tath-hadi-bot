@@ -1,4 +1,5 @@
 from datetime import date, datetime
+from zoneinfo import ZoneInfo
 
 import jdatetime
 from sqlalchemy import delete, or_, select, update
@@ -10,6 +11,24 @@ from .models import (
     AbsenceRequest, Attendance, Audit, Classroom, CoinAward, Conversation, Discount, Enrollment, GlobalDiscount,
     Inbox, LoginThrottle, MeetingInvite, Outbox, Student, utcnow,
 )
+
+TEHRAN = ZoneInfo("Asia/Tehran")
+
+
+def absence_reason_valid(text):
+    return (isinstance(text, str) and 1 <= len(text.strip()) <= 1000 and any(char.isalnum() for char in text)
+            and not text.startswith("/") and not excel.INVALID_XLSX_TEXT.search(text))
+
+
+def delay_label(seconds):
+    minutes, seconds = divmod(seconds, 60)
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours:02d}:{minutes:02d}:{seconds:02d}"
+
+
+def attendance_label(attendance):
+    return (f"حاضر با تأخیر ({delay_label(attendance.late_seconds)})"
+            if attendance.late_seconds is not None else attendance.status)
 
 
 def members(session, classroom_id, *, include_inactive=False):
@@ -95,7 +114,7 @@ def purge_student(session, student):
         Outbox.method == "sendDocument", Outbox.status.in_(("pending", "failed")),
         or_(*(filename.startswith(prefix) for prefix in (
             "students-", "attendance-", "discounts-", "coins-", "absence_requests_",
-            "meeting-", "parent-meeting-", "consultation-", "observations-", "weekly-absences-",
+            "meeting-", "parent-meeting-", "consultation-", "observations-", "weekly-absences-", "late-attendance-",
         ))),
     ).values(status="expired", payload={}))
     session.execute(delete(AbsenceFollowup).where(AbsenceFollowup.attendance_id.in_(attendance_ids)))
@@ -203,24 +222,39 @@ def apply_import(session, pending):
                 Attendance.classroom_id == classroom_id,
                 Attendance.student_id == student.id,
                 Attendance.session_date == session_date,
-            ))
+            ).with_for_update())
             if attendance and attendance.status == row["status"]:
                 continue
             jalali = jdatetime.date.fromgregorian(date=session_date).strftime("%Y/%m/%d")
+            now = utcnow()
+            status = row["status"]
+            live = now.astimezone(TEHRAN).date() == session_date
+            marked_absent = now if live and status == "غایب" else None
             if attendance is None:
                 attendance = Attendance(
                     classroom_id=classroom_id, student_id=student.id,
-                    session_date=session_date, jalali_date=jalali, status=row["status"],
+                    session_date=session_date, jalali_date=jalali, status=status,
+                    updated_at=now, absence_marked_at=marked_absent,
                 )
                 session.add(attendance)
             else:
-                attendance.status = row["status"]
-                attendance.updated_at = utcnow()
+                start = attendance.absence_marked_at or attendance.updated_at
+                if start.tzinfo is None:
+                    start = start.replace(tzinfo=now.tzinfo)
+                late = live and status == "حاضر" and attendance.status == "غایب" and start.astimezone(TEHRAN).date() == session_date
+                attendance.late_seconds = max(0, int((now - start).total_seconds())) if late else None
+                attendance.absence_marked_at = start if late else marked_absent
+                attendance.status = status
+                attendance.updated_at = now
             if student.chat_id is not None:
                 classroom = session.get(Classroom, classroom_id)
                 session.add(Outbox(method="sendMessage", payload={
                     "chat_id": student.chat_id,
-                    "text": f"دانش‌آموز گرامی، وضعیت شما برای تاریخ {jalali} ثبت شد: {row['status']}\nکلاس: {classroom.title}",
+                    "text": f"دانش‌آموز گرامی، وضعیت شما برای تاریخ {jalali} ثبت شد: {attendance_label(attendance)}"
+                            f"\nکلاس: {classroom.title}" + (
+                                f"\nمدت تأخیر (ساعت:دقیقه:ثانیه): {delay_label(attendance.late_seconds)}"
+                                if attendance.late_seconds is not None else ""
+                            ),
                 }))
         count += 1
     return count

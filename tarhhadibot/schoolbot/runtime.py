@@ -80,6 +80,14 @@ class Runner:
                 connection.exec_driver_sql("ALTER TABLE coin_awards ADD COLUMN negative BOOLEAN NOT NULL DEFAULT FALSE")
             if "reason" not in award_columns:
                 connection.exec_driver_sql("ALTER TABLE coin_awards ADD COLUMN reason VARCHAR(600)")
+            if "negative" not in {column["name"] for column in inspect(connection).get_columns("coin_categories")}:
+                connection.exec_driver_sql("ALTER TABLE coin_categories ADD COLUMN negative BOOLEAN NOT NULL DEFAULT FALSE")
+            attendance_columns = {column["name"] for column in inspect(connection).get_columns("attendance")}
+            if "absence_marked_at" not in attendance_columns:
+                timestamp = "TIMESTAMP WITH TIME ZONE" if self.engine.dialect.name == "postgresql" else "DATETIME"
+                connection.exec_driver_sql(f"ALTER TABLE attendance ADD COLUMN absence_marked_at {timestamp}")
+            if "late_seconds" not in attendance_columns:
+                connection.exec_driver_sql("ALTER TABLE attendance ADD COLUMN late_seconds INTEGER")
             if "attendance_only" not in {column["name"] for column in inspect(connection).get_columns("mentors")}:
                 connection.exec_driver_sql("ALTER TABLE mentors ADD COLUMN attendance_only BOOLEAN NOT NULL DEFAULT FALSE")
             with self.sessions(bind=connection) as session, session.begin():

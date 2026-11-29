@@ -21,7 +21,7 @@ from schoolbot.education_models import (
     MentorRegistration, SessionReport, StudentObservation,
 )
 from schoolbot.features import COINS_ADMIN_BUTTON, COINS_STUDENT_BUTTON, CONSULTATION_BUTTON, DISCOUNTS_ADMIN_BUTTON, REMINDER_BUTTON
-from schoolbot.features import HOMEWORK_BUTTON, MY_CLASSES_BUTTON
+from schoolbot.features import CONTACT_BUTTON, HOMEWORK_BUTTON, MY_CLASSES_BUTTON
 from schoolbot.parent_meeting_models import MeetingSection, ParentMeeting, ParentMeetingClass
 from schoolbot.parent_meetings import local_time
 from schoolbot.reminders import PHOTO_LIMIT, SmartReminder
@@ -228,7 +228,7 @@ class BotTests(unittest.TestCase):
         self.assertIn("بررسی پیشرفت", self.latest_text())
         self.assertIn("نوبت‌های آزاد", self.latest_text())
         self.callback(f"cf:pick:{own_id}:{slot_id}", user=student_user + 1)
-        self.assertIn("ابتدا با حساب دانش‌آموز", self.latest_text())
+        self.assertIn("حساب دانش‌آموز وارد شوید یا از حساب ولیِ متصل", self.latest_text())
         self.callback(f"cf:pick:{own_id}:{slot_id}", user=student_user)
         confirmation = f"cf:book:{own_id}:{slot_id}:{self.current_nonce(student_user)}"
         self.callback("feature:consultations:0")
@@ -431,6 +431,8 @@ class BotTests(unittest.TestCase):
         self.message("۲۰", user=owner)
         self.callback(f"coins:deduct:{self.class_id}:{self.student_id}")
         self.message("۷\nتمرین تحویل نشد", user=owner)
+        self.confirm_education(prefix="coins")
+        self.assertIn("7 سکه از موجودی شما کسر شد", self.last_payload_for(25)["text"])
         self.callback("coins:media")
         self.message(user=owner, sticker={"file_id": "test-sticker"})
         self.message(COINS_STUDENT_BUTTON)
@@ -451,6 +453,7 @@ class BotTests(unittest.TestCase):
     def test_consultation_manual_notice_targets_selected_linked_families(self):
         owner = self.config.admin_id
         self.educational_fixture(permissions=("consultation",))
+        self.login_student()
         with self.sessions.begin() as session:
             other = Student(national_id="0012345679", full_name="دانش‌آموز دوم", phone="")
             session.add_all([other, GuardianAccount(user_id=51, chat_id=51), GuardianAccount(user_id=52, chat_id=52)])
@@ -468,7 +471,7 @@ class BotTests(unittest.TestCase):
         while self.runner.deliver_one():
             pass
         self.assertEqual([payload["chat_id"] for method, payload in self.api.calls if method == "sendMessage"
-                          and payload.get("text") == "مشاوره\n\nزمان مشاوره را هماهنگ کنید."], [51])
+                          and payload.get("text") == "مشاوره\n\nزمان مشاوره را هماهنگ کنید."], [25])
         self.callback("cs:message:0", user=41)
         self.assertIn("فقط برای مدیریت", self.latest_text())
         self.callback("cs:message:0", user=owner)
@@ -478,7 +481,61 @@ class BotTests(unittest.TestCase):
         while self.runner.deliver_one():
             pass
         self.assertEqual(sorted(payload["chat_id"] for method, payload in self.api.calls if method == "sendMessage"
-                                and payload.get("text") == "مشاوره\n\nمشاوره همگانی"), [51, 52])
+                                and payload.get("text") == "مشاوره\n\nمشاوره همگانی"), [25, 52])
+
+    def test_negative_category_award_notifies_after_confirmation(self):
+        self.login_student()
+        owner = self.config.admin_id
+        self.educational_fixture(permissions=("coins",))
+        self.callback("coins:newnegative")
+        self.message("دیر رسیدن", user=owner)
+        self.message("۵", user=owner)
+        with self.sessions() as session:
+            category = session.scalars(select(CoinCategory)).one()
+            self.assertTrue(category.negative)
+            category_id = category.id
+        self.callback(f"coins:negative:{self.class_id}:0", user=41)
+        self.assertTrue(any("دیر رسیدن" in label for label in self.button_texts(self.last_payload_for(41))))
+        self.callback(f"coins:preview:{self.class_id}:{category_id}:{self.student_id}", user=41)
+        self.message("تأخیر در شروع کلاس", user=41)
+        action = self.confirm_education(41, prefix="coins")
+        self.callback(action, user=41)
+        self.assertIn("5 سکه از موجودی شما کسر شد", self.last_payload_for(25)["text"])
+        self.assertIn("تأخیر در شروع کلاس", self.last_payload_for(25)["text"])
+        with self.sessions() as session:
+            self.assertEqual(session.scalars(select(CoinAward)).one().amount, 5)
+
+    def test_late_arrival_is_calculated_announced_and_exported(self):
+        from schoolbot.service import TEHRAN
+
+        self.login_student()
+        self.educational_fixture(permissions=("attendance",))
+        today = excel.today()[0]
+        morning = datetime.combine(today, datetime.min.time(), tzinfo=TEHRAN).replace(hour=9)
+
+        def save(choice, at):
+            self.callback(f"ed:roll:{self.class_id}", user=41)
+            nonce = self.current_nonce(41)
+            self.callback(f"ed:rollmark:{nonce}:{self.student_id}:0:{choice}", user=41)
+            self.callback(f"ed:rollreview:{nonce}", user=41)
+            with patch("schoolbot.service.utcnow", return_value=at):
+                self.confirm_education(41)
+
+        save(1, morning)
+        save(1, morning + timedelta(minutes=3))
+        save(0, morning + timedelta(minutes=12, seconds=7))
+        self.assertIn("حاضر با تأخیر", self.last_payload_for(25)["text"])
+        self.assertIn("00:12:07", self.last_payload_for(25)["text"])
+        self.callback(f"ed:lateexport:{self.class_id}", user=41)
+        self.callback(f"export:attendance:{self.class_id}")
+        with self.sessions() as session:
+            row = session.scalars(select(Attendance)).one()
+            self.assertEqual((row.status, row.late_seconds), ("حاضر", 727))
+            items = session.scalars(select(Outbox).where(Outbox.method == "sendDocument").order_by(Outbox.id)).all()
+            for item, cell in zip(items, ("F2", "D2"), strict=True):
+                book = load_workbook(BytesIO(base64.b64decode(item.payload["_file"]["content"])))
+                self.assertEqual(book.active[cell].value, "00:12:07")
+                book.close()
 
     def test_smart_reminder_multiple_classes_deduplicates_and_requires_admin(self):
         owner = self.config.admin_id
@@ -638,6 +695,11 @@ class BotTests(unittest.TestCase):
         self.message("09222222222", user=user)
         self.message("هفتم", user=user)
         self.message("مدرسه هدایت", user=user)
+
+    def test_student_menu_pairs_contact_with_refresh(self):
+        self.login_student()
+        rows = self.last_payload_for(25)["reply_markup"]["keyboard"]
+        self.assertIn([{"text": CONTACT_BUTTON}, {"text": REFRESH_BUTTON}], rows)
 
     def test_family_phones_and_mentor_coin_permissions_are_class_scoped(self):
         other = self.educational_fixture(permissions=("family", "coins"))

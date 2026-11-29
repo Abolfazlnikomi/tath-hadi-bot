@@ -29,7 +29,8 @@ from .parent_meetings import MENTOR_MEETING_BUTTON, PARENT_BUTTON, ParentMeeting
 from .preferences import is_admin, records_button, records_title, save_setting
 from .reminders import SmartRemindersMixin
 from .service import (
-    apply_import, discount_scope, discount_students, get_pending_absences, members, previously_removed, purge_student, register_absence,
+    absence_reason_valid, apply_import, attendance_label, delay_label, discount_scope, discount_students,
+    get_pending_absences, members, previously_removed, purge_student, register_absence,
     revoke_student_access, validate_import,
 )
 
@@ -60,8 +61,9 @@ STUDENT_MENU = [
     [MY_CLASSES_BUTTON, ATTENDANCE_BUTTON],
     ["📝 ثبت عدم حضور", COINS_STUDENT_BUTTON],
     [HOMEWORK_BUTTON, CONSULTATION_BUTTON],
-    ["📅 جلسات من", REFRESH_BUTTON],
-    [CONTACT_BUTTON, "🎁 تخفیف‌های من"],
+    ["📅 جلسات من"],
+    [CONTACT_BUTTON, REFRESH_BUTTON],
+    ["🎁 تخفیف‌های من"],
 ]
 ADMIN_MENU = [
     ["🏫 کلاس‌ها", "➕ ایجاد کلاس"],
@@ -443,7 +445,8 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
         if state.data.get("mode", "").startswith("consultation_"):
             self.consultation_message(session, chat_id, user_id, state, text)
             return
-        if not admin and state.data.get("mode") == "coins_adjust":
+        if not admin and (state.data.get("mode") == "coins_adjust" or
+                          (state.data.get("mode") == "coins_confirm" and state.data.get("negative"))):
             self.coins_admin_message(session, chat_id, user_id, state, text)
             return
         if state.data.get("mode") == "mentor_login":
@@ -503,7 +506,7 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
             self.set_state(state, mode="absence_reason", classroom_id=pending["classroom_id"],
                            classroom_title=pending["classroom_title"], absence_date=chosen,
                            jalali_date=jdatetime.date.fromgregorian(date=day).strftime("%Y/%m/%d"))
-            self.say(session, chat_id, "علت عدم حضور را بنویسید (برای علت اختیاری، «-» بفرستید):")
+            self.say(session, chat_id, "نوشتن علت عدم حضور الزامی است. لطفاً دلیل را بنویسید:")
             return
         if action == "confirm":
             if len(parts) != 2 or parts[1] != state.data.get("nonce"):
@@ -514,6 +517,15 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
                     return
                 from datetime import date as dt_date
                 absence_d = dt_date.fromisoformat(state.data["absence_date"])
+                reason = state.data.get("reason")
+                if absence_d < excel.today()[0]:
+                    self.set_state(state)
+                    self.say(session, chat_id, "تاریخ انتخاب‌شده گذشته است؛ دوباره درخواست را شروع کنید.")
+                    return
+                if not absence_reason_valid(reason):
+                    self.set_state(state, **{**state.data, "mode": "absence_reason", "nonce": None})
+                    self.say(session, chat_id, "نوشتن علت عدم حضور الزامی است. لطفاً دلیل را بنویسید:")
+                    return
                 student = session.scalar(select(Student).where(
                     Student.bale_user_id == user_id, Student.chat_id == chat_id, Student.active.is_(True),
                 ))
@@ -526,7 +538,7 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
                     student_id=student.id,
                     classroom_id=state.data["classroom_id"],
                     absence_date=absence_d,
-                    reason=state.data.get("reason"),
+                    reason=reason,
                 )
                 self.audit(session, user_id, "register_absence", classroom_id=state.data["classroom_id"], date=str(absence_d))
                 self.set_state(state)
@@ -645,7 +657,12 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
             return
 
         elif mode == "absence_reason":
-            reason = None if text.strip() in ("-", "") else text.strip()[:1000]
+            if not self.allow(session, chat_id, ["absence"]):
+                return
+            reason = text.strip()
+            if not absence_reason_valid(reason) or text in TEXT_FEATURES:
+                self.say(session, chat_id, "نوشتن علت عدم حضور الزامی است. دلیل را در حداکثر ۱۰۰۰ نویسه بنویسید.")
+                return
             nonce = secrets.token_hex(8)
             self.set_state(
                 state,
@@ -661,7 +678,7 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
                 f"📋 پیش‌نمایش اطلاع‌رسانی عدم حضور:\n\n"
                 f"🏫 کلاس: {state.data['classroom_title']}\n"
                 f"📅 تاریخ: {state.data['jalali_date']}\n"
-                f"📝 دلیل: {reason or 'ذکر نشده'}\n\n"
+                f"📝 دلیل: {reason}\n\n"
                 f"آیا این درخواست ثبت و ارسال شود؟"
             )
             self.say(session, chat_id, preview, inline([[("تأیید و ارسال", f"confirm:{nonce}"), ("لغو", "cancel")]]))
@@ -706,7 +723,7 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
             ).where(Attendance.student_id == student.id).order_by(
                 Attendance.session_date.desc(), Attendance.id.desc(),
             ).limit(30)).all()
-            output = "\n\n".join(f"کلاس: {title}\n{item.jalali_date}: {item.status}" for item, title in records)
+            output = "\n\n".join(f"کلاس: {title}\n{item.jalali_date}: {attendance_label(item)}" for item, title in records)
             self.say(session, chat_id, output or "هنوز حضور و غیابی برای شما ثبت نشده است.")
         elif text in ("🎁 تخفیف‌های من", records_button(session)):
             discounts = session.execute(select(Discount, Classroom.title).join(
@@ -1449,10 +1466,13 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
                          student.father_phone, student.mother_phone, student.grade, student.school) for student in roster]
             elif kind == "attendance":
                 roster = members(session, classroom_id)
-                statuses = {item.student_id: item.status for item in session.scalars(select(Attendance).where(
+                statuses = {item.student_id: item for item in session.scalars(select(Attendance).where(
                     Attendance.classroom_id == classroom_id, Attendance.session_date == current_date,
                 ))}
-                rows = [(student.national_id, student.full_name, statuses.get(student.id, "")) for student in roster]
+                for student in roster:
+                    record = statuses.get(student.id)
+                    rows.append((student.national_id, student.full_name, record.status if record else "",
+                                 delay_label(record.late_seconds) if record and record.late_seconds is not None else ""))
         try:
             content = excel.workbook(kind, rows, classroom_id, current_date.isoformat() if kind == "attendance" else None)
         except excel.ExcelError as error:

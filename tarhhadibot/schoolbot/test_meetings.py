@@ -303,6 +303,10 @@ class MeetingTests(unittest.TestCase):
         self.assertIn("چهارشنبه", days[0]["text"])
         self.assertIn("پنجشنبه", days[1]["text"])
         self.send(101, callback=days[0]["callback_data"])
+        self.send(101, "-")
+        self.assertIn("الزامی", self.last(101)["text"])
+        with self.runner.sessions() as session:
+            self.assertIsNone(session.scalar(select(AbsenceRequest)))
         self.send(101, "بیماری")
         confirmation = self.last(101)["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
         self.send(101, callback=confirmation)

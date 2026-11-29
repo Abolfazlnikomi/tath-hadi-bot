@@ -14,7 +14,8 @@ HEADERS = {
     "students": ["نام و نام خانوادگی", "کد ملی", "شماره تماس", "شماره تماس پدر", "شماره تماس مادر", "پایه", "مدرسه"],
     "mentors": ["نام و نام خانوادگی", "کد ملی", "شماره تماس"],
     "mentor_codes": ["نام و نام خانوادگی", "کد ملی", "شماره تماس", "کد فعال‌سازی"],
-    "attendance": ["کد ملی", "نام و نام خانوادگی", "وضعیت (حاضر / غایب)"],
+    "attendance": ["کد ملی", "نام و نام خانوادگی", "وضعیت (حاضر / غایب)", "مدت تأخیر (ساعت:دقیقه:ثانیه)"],
+    "late_attendance": ["کد ملی", "نام و نام خانوادگی", "تاریخ شمسی", "ساعت ثبت غیبت", "ساعت ثبت حضور", "مدت تأخیر (ساعت:دقیقه:ثانیه)"],
     "discounts": ["کد ملی", "نام و نام خانوادگی", "کد تخفیف", "توضیحات/عنوان دوره"],
     "meeting_invites": ["کد ملی"],
     "observations": ["کلاس", "کد ملی", "نام و نام خانوادگی", "تاریخ شمسی", "توضیح"],
@@ -154,7 +155,7 @@ def parse(content, kind, classroom_id, max_rows=10000):
             while headers and not headers[-1]:
                 headers.pop()
             phone_columns = student_phone_columns(headers)
-        elif headers != HEADERS[kind]:
+        elif headers != HEADERS[kind] and not (kind == "attendance" and headers == HEADERS[kind][:3]):
             raise ExcelError("عنوان ستون‌ها را تغییر ندهید.")
         records, seen = [], set()
         for index, cells in enumerate(iterator, 2):

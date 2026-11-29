@@ -56,6 +56,8 @@ class Attendance(Base):
     jalali_date: Mapped[str] = mapped_column(String(10))
     status: Mapped[str] = mapped_column(String(10))
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    absence_marked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    late_seconds: Mapped[int | None] = mapped_column(Integer)
 
 
 class Discount(Base):
@@ -107,6 +109,7 @@ class CoinCategory(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     title: Mapped[str] = mapped_column(String(80), unique=True)
     amount: Mapped[int] = mapped_column(Integer)
+    negative: Mapped[bool] = mapped_column(Boolean, default=False)
 
 
 class CoinAward(Base):
