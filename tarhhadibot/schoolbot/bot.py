@@ -735,12 +735,20 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
                 GlobalDiscount.student_id == student.id,
             ).order_by(GlobalDiscount.id))
             title = records_title(session)
-            value_label = "کد تخفیف" if title == "تخفیف‌ها" else "عنوان/کد"
-            entries = [(item, f"کلاس: {class_title}") for item, class_title in discounts]
-            entries.extend((item, "بدون وابستگی به کلاس") for item in general_discounts)
-            output = "\n\n".join(f"{scope}\n{value_label}: {item.code}\n{item.description}" for item, scope in entries)
-            empty = "تخفیفی برای شما ثبت نشده است." if title == "تخفیف‌ها" else f"در بخش «{title}» رکوردی برای شما ثبت نشده است."
-            self.say(session, chat_id, (f"{title}\n\n" + output) if output else empty)
+            is_discounts = title == "تخفیف‌ها"
+            value_label = "کد تخفیف" if is_discounts else "عنوان/کد"
+            class_scope = "تخفیف کلاس" if is_discounts else "کلاس"
+            general_scope = "🌐 تخفیف سراسری (مستقل از کلاس)" if is_discounts else "🌐 سراسری (مستقل از کلاس)"
+            entries = [(item, f"🏫 {class_scope}: {class_title}") for item, class_title in discounts]
+            entries.extend((item, general_scope) for item in general_discounts)
+            output = "\n\n".join(
+                f"{scope}\n🏷 {value_label}: {item.code}"
+                + (f"\n📝 توضیح: {item.description}" if item.description else "")
+                for item, scope in entries
+            )
+            heading = "🎁 تخفیف‌های شما" if is_discounts else f"🎁 {title}"
+            empty = "هنوز تخفیفی برای شما ثبت نشده است." if is_discounts else f"در بخش «{title}» رکوردی برای شما ثبت نشده است."
+            self.say(session, chat_id, f"{heading}\n\n{output or empty}")
         elif text in (CONTACT_BUTTON, "☎️ راه‌های ارتباطی"):
             self.contacts(session, chat_id)
         else:

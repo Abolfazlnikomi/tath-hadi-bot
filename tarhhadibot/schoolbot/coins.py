@@ -25,7 +25,9 @@ PAGE_SIZE = 10
 TEHRAN = ZoneInfo("Asia/Tehran")
 TITLE_TRANSLATION = str.maketrans("يك", "یک")
 NEGATIVE_TITLE = "کسر سکه"
-NET_AMOUNT = case((CoinAward.negative.is_(True), -CoinAward.amount), else_=CoinAward.amount)
+PERSONAL_EDIT = "ویرایش امتیاز شخصی دانش آموز"
+SIGNED_AMOUNT = case((CoinAward.negative.is_(True), -CoinAward.amount), else_=CoinAward.amount)
+NET_AMOUNT = case((CoinAward.revoked.is_(True), 0), else_=SIGNED_AMOUNT)
 
 
 def _keyboard(rows):
@@ -69,7 +71,7 @@ def _append(sheet, values, fill=None):
 def coin_report(session, classroom_id):
     book = Workbook(write_only=True)
     summary = _sheet(book, "خلاصه سکه‌ها", ["کد ملی", "نام و نام خانوادگی", "وضعیت عضویت", "سکه در این کلاس"])
-    history = _sheet(book, "ریز امتیازات", ["کد ملی", "نام و نام خانوادگی", "بخش امتیاز", "سکه", "زمان ثبت (شمسی)", "توضیح"])
+    history = _sheet(book, "ریز امتیازات", ["کد ملی", "نام و نام خانوادگی", "بخش امتیاز", "سکه", "زمان ثبت (شمسی)", "توضیح", "وضعیت"])
     totals = select(CoinAward.student_id, func.sum(NET_AMOUNT).label("total")).where(
         CoinAward.classroom_id == classroom_id,
     ).group_by(CoinAward.student_id).subquery()
@@ -83,12 +85,13 @@ def coin_report(session, classroom_id):
         status = "عضو سابق" if member_id is None else "فعال" if active else "غیرفعال"
         _append(summary, (national_id, name, status, total or 0))
     awards = select(Student.national_id, Student.full_name, CoinAward.category_title,
-                    NET_AMOUNT, CoinAward.created_at, CoinAward.reason).select_from(CoinAward).join(Student).where(
+                    SIGNED_AMOUNT, CoinAward.created_at, CoinAward.reason, CoinAward.revoked).select_from(CoinAward).join(Student).where(
         CoinAward.classroom_id == classroom_id,
     ).order_by(CoinAward.id.desc()).execution_options(yield_per=1000)
-    for national_id, name, category, amount, created_at, reason in session.execute(awards):
-        _append(history, (national_id, name, category, amount, _jalali(created_at), reason or ""),
-                "FFC7CE" if amount < 0 else "FFE699")
+    for national_id, name, category, amount, created_at, reason, revoked in session.execute(awards):
+        status = f"پس گرفته شد ({amount:,} سکه)" if revoked else "ثبت‌شده"
+        _append(history, (national_id, name, category, 0 if revoked else amount, _jalali(created_at), reason or "", status),
+                "E7E6E6" if revoked else "FFC7CE" if amount < 0 else "FFE699")
     result = BytesIO()
     book.save(result)
     return result.getvalue()
@@ -98,7 +101,8 @@ def valid_coin_delivery(session, message):
     _, award_id, recipient_id = message.dedupe_key.split(":")
     award = session.get(CoinAward, int(award_id))
     student = session.get(Student, award.student_id) if award else None
-    return (enabled(session, "coins") and student is not None and student.active and student.bale_user_id == int(recipient_id)
+    return (enabled(session, "coins") and student is not None and not award.revoked
+            and student.active and student.bale_user_id == int(recipient_id)
             and student.chat_id == message.payload.get("chat_id"))
 
 
@@ -106,9 +110,12 @@ class CoinsMixin:
     def coins_menu(self, session, chat_id, state):
         self.set_state(state)
         self.say(session, chat_id, "🪙 مدیریت امتیازات و سکه‌های هادی", _keyboard([
-            [("➕ ایجاد بخش امتیاز", "coins:new"), ("⚙️ ویرایش ارزش بخش‌ها", "coins:manage:0")],
-            [("🟥 ایجاد بخش امتیاز منفی", "coins:newnegative")],
+            [("ایجاد بخش امتیاز مثبت", "coins:new")],
+            [("ایجاد بخش امتیاز منفی", "coins:newnegative")],
+            [("ویرایش ارزش بخش‌های مثبت", "coins:managepositive:0")],
+            [("ویرایش ارزش بخش‌های منفی", "coins:managenegative:0")],
             [("🏫 ثبت امتیاز و گزارش کلاس‌ها", "coins:classes:0")],
+            [(PERSONAL_EDIT, "coins:editclasses:0")],
             [("🖼 تصویر یا استیکر سکه", "coins:media")],
         ]))
 
@@ -121,14 +128,16 @@ class CoinsMixin:
         if media:
             kind, file_id = json.loads(media.value)
             self.queue(session, "sendPhoto" if kind == "photo" else "sendSticker", {"chat_id": chat_id, kind: file_id})
-        lines = [f"موجودی: {total:,}"]
+        lines = ["🪙 کیف سکه‌های هادی", f"\n💰 موجودی: {total:,} سکه"]
         if recent:
-            lines.append("\nآخرین امتیازها:")
-            lines.extend(f"{'🟥 −' if award.negative else '🟨 +'}{award.amount:,} | {award.category_title} | {title}"
-                         + (f" | {award.reason}" if award.reason else "")
+            lines.append("\n📋 آخرین امتیازهای شما:")
+            lines.extend(f"\n{'↩️' if award.revoked else '➖' if award.negative else '➕'} {award.amount:,} سکه | {award.category_title}"
+                         + (" (پس گرفته شد)" if award.revoked else "")
+                         + f"\n🏫 کلاس: {title}"
+                         + (f"\n📝 توضیح: {award.reason}" if award.reason else "")
                          for award, title in recent)
         else:
-            lines.append("هنوز امتیازی برای شما ثبت نشده است.")
+            lines.append("\n🌱 هنوز امتیازی برایتان ثبت نشده. اولین امتیازتان همین‌جا نمایش داده می‌شود!")
         self.say(session, chat_id, "\n".join(lines))
 
     def _coins_page(self, session, chat_id, query, page, prefix, heading, empty, button, back, controls=()):
@@ -219,6 +228,8 @@ class CoinsMixin:
             self.set_state(state)
             self.say(session, chat_id, f"✅ «{category.title}»: {'−' if category.negative else '+'}{amount:,} سکه برای هر ثبت.",
                      _keyboard([[("مدیریت امتیازات", "coins:menu")]]))
+        elif mode == "coins_revoke":
+            self.say(session, chat_id, "برای پس گرفتن امتیاز، از دکمهٔ تأیید یا لغو استفاده کنید.")
         else:
             self.say(session, chat_id, "برای ثبت امتیاز از دکمهٔ تأیید یا لغو استفاده کنید.")
 
@@ -230,12 +241,16 @@ class CoinsMixin:
         _, action, *args = data.split(":")
         admin = is_admin(session, user_id, self.config.admin_id)
         if not admin and action not in ("class", "categories", "students", "preview", "confirm", "negative", "custom", "deduct",
-                                        "history", "adjust"):
+                                        "history", "personal", "records", "adjust", "revoke", "confirmrevoke"):
             self.say(session, chat_id, "دسترسی مجاز نیست.")
             return
         if action == "confirm":
             if len(args) == 1:
                 self._coins_confirm(session, chat_id, user_id, state, args[0])
+            return
+        if action == "confirmrevoke":
+            if len(args) == 1:
+                self._coins_confirm_revoke(session, chat_id, user_id, state, args[0])
             return
         if action == "menu" and not args:
             self.coins_menu(session, chat_id, state)
@@ -248,10 +263,12 @@ class CoinsMixin:
             negative = action == "newnegative"
             self.set_state(state, mode="coins_title", negative=negative)
             self.say(session, chat_id, "نام بخش امتیاز منفی را بفرستید؛ مثلاً تأخیر." if negative
-                     else "نام بخش امتیاز را بفرستید؛ مثلاً فعالیت کلاسی.")
+                     else "نام بخش امتیاز مثبت را بفرستید؛ مثلاً فعالیت کلاسی.")
             return
-        lengths = {"manage": 1, "classes": 1, "edit": 1, "class": 1, "categories": 2,
-                   "students": 3, "preview": 3, "report": 1, "negative": 2, "custom": 2, "deduct": 2, "history": 2, "adjust": 2}
+        lengths = {"manage": 1, "managepositive": 1, "managenegative": 1,
+                   "classes": 1, "editclasses": 1, "edit": 1, "class": 1, "categories": 2,
+                   "students": 3, "preview": 3, "report": 1, "negative": 2, "custom": 2,
+                   "deduct": 2, "history": 2, "personal": 2, "records": 3, "adjust": 2, "revoke": 2}
         if lengths.get(action) != len(args) or not all(re.fullmatch(r"[0-9]{1,10}", arg) for arg in args):
             return
         ids = tuple(map(int, args))
@@ -261,10 +278,17 @@ class CoinsMixin:
             self.say(session, chat_id, "مجوز ثبت سکه برای این کلاس ندارید.")
             return
         self.set_state(state)
-        if action == "manage":
-            self._coins_page(session, chat_id, select(CoinCategory).where(CoinCategory.title != NEGATIVE_TITLE).order_by(CoinCategory.id), ids[0], "coins:manage",
-                             "بخش موردنظر را برای ویرایش انتخاب کنید.", "بخشی برای نمایش وجود ندارد.",
-                             lambda item: (f"{'🟥 −' if item.negative else '🟨 +'}{item.amount:,} | {item.title}",
+        if action in ("manage", "managepositive", "managenegative"):
+            query = select(CoinCategory).where(CoinCategory.title != NEGATIVE_TITLE).order_by(CoinCategory.id)
+            label = "بخش‌های امتیاز"
+            if action != "manage":
+                negative = action == "managenegative"
+                query = query.where(CoinCategory.negative.is_(negative))
+                label += " منفی" if negative else " مثبت"
+            self._coins_page(session, chat_id, query, ids[0], f"coins:{action}",
+                             f"{label} | بخش موردنظر را برای ویرایش ارزش انتخاب کنید.",
+                             f"هنوز بخشی در «{label}» تعریف نشده است.",
+                             lambda item: (f"{'−' if item.negative else '+'}{item.amount:,} | {item.title}",
                                            f"coins:edit:{item.id}"), "coins:menu")
             return
         if action == "edit":
@@ -276,19 +300,21 @@ class CoinsMixin:
             else:
                 self.say(session, chat_id, "این بخش پیدا نشد.")
             return
-        if action == "classes":
-            self._coins_page(session, chat_id, select(Classroom).order_by(Classroom.id), ids[0], "coins:classes",
+        if action in ("classes", "editclasses"):
+            personal = action == "editclasses"
+            self._coins_page(session, chat_id, select(Classroom).order_by(Classroom.id), ids[0], f"coins:{action}",
                              "کلاس را انتخاب کنید.", "کلاسی برای نمایش وجود ندارد.",
-                             lambda item: (item.title, f"coins:class:{item.id}"), "coins:menu")
+                             lambda item: (item.title, f"coins:personal:{item.id}:0" if personal
+                                           else f"coins:class:{item.id}"), "coins:menu")
             return
         classroom = session.get(Classroom, ids[0])
         if classroom is None:
             self.say(session, chat_id, "این کلاس پیدا نشد.")
             return
         if action == "class":
-            rows = [[("🟨 ثبت امتیاز مثبت", f"coins:categories:{classroom.id}:0"),
-                     ("🟥 ثبت امتیاز منفی", f"coins:negative:{classroom.id}:0")],
-                    [("ویرایش امتیازهای ثبت‌شده", f"coins:history:{classroom.id}:0")]]
+            rows = [[("ثبت امتیاز مثبت", f"coins:categories:{classroom.id}:0"),
+                     ("ثبت امتیاز منفی", f"coins:negative:{classroom.id}:0")],
+                    [(PERSONAL_EDIT, f"coins:personal:{classroom.id}:0")]]
             if admin and enabled(session, "excel"):
                 rows.append([("📥 اکسل سکه‌های کلاس", f"coins:report:{classroom.id}")])
             rows.append([("بازگشت به کلاس‌ها", "coins:classes:0" if admin else "ed:classes:0")])
@@ -318,25 +344,75 @@ class CoinsMixin:
                              f"coins:custom:{classroom.id}", "دانش‌آموز را برای ثبت امتیاز منفی انتخاب کنید.",
                              "دانش‌آموز فعالی وجود ندارد.", lambda item: (item.full_name, f"coins:deduct:{classroom.id}:{item.id}"),
                              f"coins:negative:{classroom.id}:0")
+        elif action == "personal":
+            has_award = select(CoinAward.id).where(
+                CoinAward.classroom_id == classroom.id, CoinAward.student_id == Student.id,
+            ).exists()
+            roster = select(Student).where(has_award).order_by(Student.full_name, Student.id)
+            self._coins_page(session, chat_id, roster, ids[1], f"coins:personal:{classroom.id}",
+                             f"{PERSONAL_EDIT} | کلاس «{classroom.title}»\nدانش‌آموز را انتخاب کنید.",
+                             "در این کلاس هنوز امتیازی ثبت نشده است.",
+                             lambda item: (f"{item.full_name} | {item.national_id}",
+                                           f"coins:records:{classroom.id}:{item.id}:0"),
+                             f"coins:class:{classroom.id}")
+        elif action == "records":
+            student = session.get(Student, ids[1])
+            if student is None:
+                return
+            query = select(CoinAward).where(
+                CoinAward.classroom_id == classroom.id, CoinAward.student_id == student.id,
+            ).order_by(CoinAward.id.desc())
+            self._coins_page(session, chat_id, query, ids[2], f"coins:records:{classroom.id}:{student.id}",
+                             f"امتیازهای «{student.full_name}» | کلاس «{classroom.title}»\nثبت موردنظر را انتخاب کنید.",
+                             "برای این دانش‌آموز در این کلاس امتیازی ثبت نشده است.",
+                             lambda award: (f"#{award.id} | {'−' if award.negative else '+'}{award.amount:,} | "
+                                            f"{award.category_title[:28]} | {_jalali(award.created_at)}"
+                                            + (" | پس گرفته شد" if award.revoked else ""),
+                                            f"coins:adjust:{classroom.id}:{award.id}"),
+                             f"coins:personal:{classroom.id}:0")
         elif action == "history":
             query = select(CoinAward).join(Student).where(CoinAward.classroom_id == classroom.id).order_by(CoinAward.id.desc())
             self._coins_page(session, chat_id, query, ids[1], f"coins:history:{classroom.id}", "سابقه را برای ویرایش انتخاب کنید.",
                              "سابقه‌ای ثبت نشده است.",
-                             lambda award: (f"{'🟥 −' if award.negative else '🟨 +'}{award.amount} | {session.get(Student, award.student_id).full_name[:45]}",
+                             lambda award: (f"{'−' if award.negative else '+'}{award.amount} | {session.get(Student, award.student_id).full_name[:45]}",
                                             f"coins:adjust:{classroom.id}:{award.id}"), f"coins:class:{classroom.id}")
-        elif action in ("deduct", "adjust"):
-            award = session.get(CoinAward, ids[1]) if action == "adjust" else None
-            if action == "adjust" and (award is None or award.classroom_id != classroom.id):
+        elif action in ("deduct", "adjust", "revoke"):
+            award = None if action == "deduct" else session.get(CoinAward, ids[1])
+            if action != "deduct" and (award is None or award.classroom_id != classroom.id):
                 return
             student = session.get(Student, award.student_id) if award else active_member(session, classroom.id, ids[1])
             if student is None:
                 return
+            if award:
+                back = ("بازگشت به امتیازهای دانش‌آموز", f"coins:records:{classroom.id}:{student.id}:0")
+                details = (
+                    f"دانش‌آموز: {student.full_name}\nکلاس: {classroom.title}"
+                    f"\nثبت شمارهٔ {award.id} | {_jalali(award.created_at)}"
+                    f"\nبخش: {award.category_title}\nمقدار: {'−' if award.negative else '+'}{award.amount:,} سکه"
+                    + (f"\nتوضیح: {award.reason}" if award.reason else "")
+                )
+                if award.revoked:
+                    self.say(session, chat_id, details + "\nاین امتیاز قبلاً پس گرفته شده است.", _keyboard([[back]]))
+                    return
+                if action == "revoke":
+                    if award.negative:
+                        return
+                    nonce = secrets.token_hex(8)
+                    self.set_state(state, mode="coins_revoke", nonce=nonce, classroom_id=classroom.id,
+                                   student_id=student.id, award_id=award.id, amount=award.amount)
+                    self.say(session, chat_id, details + f"\n\nهمین {award.amount:,} سکه از موجودی دانش‌آموز کم شود؟",
+                             _keyboard([[("تأیید پس گرفتن", f"coins:confirmrevoke:{nonce}"),
+                                         ("لغو", f"coins:adjust:{classroom.id}:{award.id}")]]))
+                    return
+                self.set_state(state, mode="coins_adjust", classroom_id=classroom.id, student_id=student.id, award_id=award.id)
+                rows = [[("پس گرفتن همین امتیاز", f"coins:revoke:{classroom.id}:{award.id}")]] if not award.negative else []
+                self.say(session, chat_id, details + "\n\nبرای ویرایش، تعداد جدید را بنویسید. در خط دوم می‌توانید توضیح بنویسید.",
+                         _keyboard(rows + [[back]]))
+                return
             self.set_state(state, mode="coins_adjust", classroom_id=classroom.id, student_id=student.id,
-                           award_id=award.id if award else None)
-            self.say(session, chat_id, f"امتیاز «{student.full_name}»"
-                     + (f" | مقدار فعلی: {'−' if award.negative else '+'}{award.amount}\nتعداد جدید را بنویسید." if award
-                        else "\nتعداد سکه برای کسر را به صورت عدد مثبت بنویسید.")
-                     + "\nدر خط دوم می‌توانید توضیح بنویسید.")
+                           award_id=None)
+            self.say(session, chat_id, f"امتیاز «{student.full_name}»\nتعداد سکه برای کسر را به صورت عدد مثبت بنویسید."
+                     "\nدر خط دوم می‌توانید توضیح بنویسید.")
         else:
             category = session.get(CoinCategory, ids[1])
             if category is None or category.title == NEGATIVE_TITLE:
@@ -397,6 +473,10 @@ class CoinsMixin:
             if award is None or (award.classroom_id, award.student_id) != (room_id, student_id):
                 self.set_state(state)
                 return
+            if award.revoked:
+                self.set_state(state)
+                self.say(session, chat_id, "این امتیاز قبلاً پس گرفته شده و قابل ویرایش نیست.")
+                return
             previous = award.amount
         else:
             self.coin_award_preview(session, chat_id, state, {"classroom_id": room_id, "student_id": student_id,
@@ -410,6 +490,31 @@ class CoinsMixin:
         self.set_state(state)
         self.say(session, chat_id, "✅ امتیاز ثبت شد و موجودی به‌روز شد.",
                  _keyboard([[("امتیازات کلاس", f"coins:class:{room_id}")]]))
+
+    def _coins_confirm_revoke(self, session, chat_id, user_id, state, nonce):
+        pending = state.data
+        if pending.get("mode") != "coins_revoke" or pending.get("nonce") != nonce:
+            self.say(session, chat_id, "درخواست معتبر نیست یا قبلاً پردازش شده است.")
+            return
+        self.set_state(state)
+        room_id, student_id = pending["classroom_id"], pending["student_id"]
+        if not class_access(session, self.config.admin_id, user_id, room_id, "coins"):
+            self.say(session, chat_id, "مجوز ویرایش امتیاز برای این کلاس ندارید.")
+            return
+        award = session.get(CoinAward, pending["award_id"], with_for_update=True)
+        if award is None or (award.classroom_id, award.student_id) != (room_id, student_id) or award.negative:
+            self.say(session, chat_id, "این ثبت امتیاز مثبت پیدا نشد.")
+            return
+        back = _keyboard([[("بازگشت به امتیازهای دانش‌آموز", f"coins:records:{room_id}:{student_id}:0")]])
+        if award.revoked:
+            self.say(session, chat_id, "این امتیاز قبلاً پس گرفته شده است.", back)
+            return
+        if award.amount != pending["amount"]:
+            self.say(session, chat_id, "مقدار امتیاز تغییر کرده است. ثبت را دوباره انتخاب کنید.", back)
+            return
+        award.revoked = True
+        self.audit(session, user_id, "coin_award_revoke", award_id=award.id, amount=award.amount)
+        self.say(session, chat_id, f"✅ همان {award.amount:,} سکه از موجودی دانش‌آموز کم شد. سابقهٔ این ثبت باقی می‌ماند.", back)
 
     def _coins_confirm(self, session, chat_id, user_id, state, nonce):
         pending = state.data
@@ -449,7 +554,7 @@ class CoinsMixin:
         if linked:
             session.add(Outbox(method="sendMessage", dedupe_key=f"coins:{award.id}:{student.bale_user_id}", payload={
                 "chat_id": student.chat_id,
-                "text": (f"🟥 {award.amount:,} سکه از موجودی شما کسر شد.\n" if negative else
+                "text": (f"➖ {award.amount:,} سکه از موجودی شما کسر شد.\n" if negative else
                          f"🪙 برای شما {award.amount:,} سکهٔ هادی ثبت شد.\n")
                         +
                         f"بخش: {award.category_title}\nکلاس: {classroom.title}\n"

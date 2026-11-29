@@ -2,7 +2,7 @@ from datetime import date, datetime, timezone
 
 from sqlalchemy import (
     JSON, BigInteger, Boolean, CheckConstraint, Date, DateTime, ForeignKey, Index,
-    Integer, String, Text, UniqueConstraint,
+    Integer, String, Text, UniqueConstraint, false,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
@@ -125,6 +125,7 @@ class CoinAward(Base):
     category_title: Mapped[str] = mapped_column(String(80))
     amount: Mapped[int] = mapped_column(Integer)
     negative: Mapped[bool] = mapped_column(Boolean, default=False)
+    revoked: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
     reason: Mapped[str | None] = mapped_column(String(600))
     actor_id: Mapped[int] = mapped_column(BigInteger)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)

@@ -951,6 +951,7 @@ class BotTests(unittest.TestCase):
         self.assertIn(COINS_STUDENT_BUTTON, self.button_texts(self.last_payload_for(25)))
         self.message(COINS_STUDENT_BUTTON)
         self.assertIn("موجودی: 0", self.latest_text())
+        self.assertIn("🌱 هنوز امتیازی", self.latest_text())
         self.message(COINS_ADMIN_BUTTON, user=self.config.admin_id)
 
         def click(label):
@@ -976,7 +977,8 @@ class BotTests(unittest.TestCase):
         self.assertIn("برای شما 15 سکه", notice["text"])
         self.message(COINS_STUDENT_BUTTON)
         self.assertIn("موجودی: 15", self.latest_text())
-        self.assertIn("فعالیت کلاسی | ریاضی", self.latest_text())
+        self.assertIn("🪙 کیف سکه‌های هادی", self.latest_text())
+        self.assertIn("➕ 15 سکه | فعالیت کلاسی\n🏫 کلاس: ریاضی", self.latest_text())
         with self.sessions() as session:
             award = session.scalars(select(CoinAward)).one()
             self.assertEqual((award.amount, award.actor_id), (15, self.config.admin_id))
@@ -986,6 +988,118 @@ class BotTests(unittest.TestCase):
         while self.runner.deliver_one():
             pass
         self.assertIn(("sendMessage", notice), self.api.calls)
+
+    def test_coin_admin_menu_separates_positive_and_negative_value_editing(self):
+        owner = self.config.admin_id
+        self.callback("coins:menu")
+        rows = self.last_payload_for(owner)["reply_markup"]["inline_keyboard"]
+        self.assertEqual([[button["text"] for button in row] for row in rows[:4]], [
+            ["ایجاد بخش امتیاز مثبت"], ["ایجاد بخش امتیاز منفی"],
+            ["ویرایش ارزش بخش‌های مثبت"], ["ویرایش ارزش بخش‌های منفی"],
+        ])
+        positive_id = self.coin_category()
+        self.callback("coins:newnegative")
+        self.message("تأخیر", user=owner)
+        self.message("۵", user=owner)
+        with self.sessions() as session:
+            negative_id = session.scalar(select(CoinCategory.id).where(CoinCategory.negative.is_(True)))
+        for action, entry, category_id, amount in (
+            ("managepositive", "+15 | فعالیت کلاسی", positive_id, 20),
+            ("managenegative", "−5 | تأخیر", negative_id, 7),
+        ):
+            self.callback(f"coins:{action}:0")
+            self.assertEqual(self.button_texts(self.last_payload_for(owner)), [entry, "بازگشت"])
+            self.callback(f"coins:edit:{category_id}")
+            self.message(str(amount), user=owner)
+            with self.sessions() as session:
+                self.assertEqual(session.get(CoinCategory, category_id).amount, amount)
+
+    def test_personal_coin_revoke_affects_only_selected_award_and_keeps_history(self):
+        self.login_student()
+        owner = self.config.admin_id
+        category_id = self.coin_category()
+        self.callback(self.coin_preview(category_id))
+        self.callback(self.coin_preview(category_id))
+        with self.sessions.begin() as session:
+            selected_id, other_id = session.scalars(select(CoinAward.id).order_by(CoinAward.id)).all()
+            session.get(CoinCategory, category_id).amount = 50
+
+        def click(label):
+            rows = self.last_payload_for(owner)["reply_markup"]["inline_keyboard"]
+            self.callback(next(button["callback_data"] for row in rows for button in row if label in button["text"]))
+
+        self.callback("coins:menu")
+        click("ویرایش امتیاز شخصی دانش آموز")
+        click("ریاضی")
+        click("0012345678")
+        click(f"#{selected_id} |")
+        click("پس گرفتن همین امتیاز")
+        first_confirm = "coins:confirmrevoke:" + self.current_nonce()
+        self.assertIn("همین 15 سکه", self.latest_text())
+        click("لغو")
+        self.callback(first_confirm)
+        self.message(COINS_STUDENT_BUTTON)
+        self.assertIn("موجودی: 30", self.latest_text())
+
+        self.callback(f"coins:revoke:{self.class_id}:{selected_id}")
+        confirm = "coins:confirmrevoke:" + self.current_nonce()
+        click("تأیید پس گرفتن")
+        self.assertIn("همان 15 سکه", self.latest_text())
+        self.callback(confirm)
+        self.callback(f"coins:adjust:{self.class_id}:{selected_id}")
+        self.assertNotIn("پس گرفتن همین امتیاز", self.button_texts(self.last_payload_for(owner)))
+        self.message(COINS_STUDENT_BUTTON)
+        self.assertIn("موجودی: 15", self.latest_text())
+        self.assertIn("فعالیت کلاسی (پس گرفته شد)", self.latest_text())
+        self.callback(f"coins:report:{self.class_id}")
+        with self.sessions() as session:
+            selected = session.get(CoinAward, selected_id)
+            self.assertEqual((selected.amount, selected.revoked), (15, True))
+            self.assertFalse(session.get(CoinAward, other_id).revoked)
+            self.assertEqual(len(session.scalars(select(Audit).where(Audit.action == "coin_award_revoke")).all()), 1)
+            document = session.scalars(select(Outbox).where(Outbox.method == "sendDocument")).one()
+            with BytesIO(base64.b64decode(document.payload["_file"]["content"])) as content:
+                book = load_workbook(content)
+                self.assertEqual(book["خلاصه سکه‌ها"]["D2"].value, 15)
+                self.assertEqual(book["ریز امتیازات"]["D3"].value, 0)
+                self.assertIn("پس گرفته شد", book["ریز امتیازات"]["G3"].value)
+                book.close()
+
+    def test_personal_coin_revoke_rejects_changed_amount(self):
+        self.callback(self.coin_preview(self.coin_category()))
+        with self.sessions() as session:
+            award_id = session.scalars(select(CoinAward.id)).one()
+        self.callback(f"coins:revoke:{self.class_id}:{award_id}")
+        confirm = "coins:confirmrevoke:" + self.current_nonce()
+        with self.sessions.begin() as session:
+            session.get(CoinAward, award_id).amount = 20
+        self.callback(confirm)
+        self.assertIn("مقدار امتیاز تغییر کرده", self.latest_text())
+        with self.sessions() as session:
+            self.assertFalse(session.get(CoinAward, award_id).revoked)
+
+    def test_coin_revoke_upgrade_preserves_existing_awards(self):
+        engine = create_engine("sqlite+pysqlite:///:memory:")
+        self.addCleanup(engine.dispose)
+        runner = Runner(self.config, self.api, engine)
+        with engine.begin() as connection:
+            connection.exec_driver_sql("""
+                CREATE TABLE coin_awards (
+                    id INTEGER PRIMARY KEY, classroom_id INTEGER NOT NULL, student_id INTEGER NOT NULL,
+                    category_id INTEGER NOT NULL, category_title VARCHAR(80) NOT NULL, amount INTEGER NOT NULL,
+                    negative BOOLEAN NOT NULL DEFAULT FALSE, reason VARCHAR(600), actor_id BIGINT NOT NULL,
+                    created_at DATETIME NOT NULL
+                )
+            """)
+            connection.exec_driver_sql("""
+                INSERT INTO coin_awards
+                    (id, classroom_id, student_id, category_id, category_title, amount, actor_id, created_at)
+                VALUES (1, 1, 1, 1, 'original award', 15, 10, CURRENT_TIMESTAMP)
+            """)
+        runner.initialize()
+        with runner.sessions() as session:
+            award = session.get(CoinAward, 1)
+            self.assertEqual((award.amount, award.revoked), (15, False))
 
     def test_coins_recheck_amount_membership_and_feature_and_keep_history(self):
         category_id = self.coin_category()
@@ -1707,8 +1821,8 @@ class BotTests(unittest.TestCase):
             pending["rows"][0]["description"] = "دوره جدید"
             apply_import(session, pending)
         self.message("🎁 تخفیف‌های من")
-        self.assertIn("OFF-20", self.latest_text())
-        self.assertIn("دوره جدید", self.latest_text())
+        self.assertIn("🎁 تخفیف‌های شما", self.latest_text())
+        self.assertIn("🏫 تخفیف کلاس: ریاضی\n🏷 کد تخفیف: OFF-20\n📝 توضیح: دوره جدید", self.latest_text())
         with self.sessions() as session:
             self.assertEqual(session.scalar(select(func.count()).select_from(Discount)), 1)
 
@@ -1777,7 +1891,7 @@ class BotTests(unittest.TestCase):
         self.callback(f"confirm:{nonce}")
         self.callback(f"confirm:{nonce}")
         self.message("🎁 تخفیف‌های من", user=26)
-        self.assertIn("001-OFF", self.latest_text())
+        self.assertIn("🌐 تخفیف سراسری (مستقل از کلاس)\n🏷 کد تخفیف: 001-OFF", self.latest_text())
         self.assertNotIn("OFF-20", self.latest_text())
         self.message("🎁 تخفیف‌های من")
         self.assertIn("OFF-20", self.latest_text())

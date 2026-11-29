@@ -80,6 +80,8 @@ class Runner:
                 connection.exec_driver_sql("ALTER TABLE coin_awards ADD COLUMN negative BOOLEAN NOT NULL DEFAULT FALSE")
             if "reason" not in award_columns:
                 connection.exec_driver_sql("ALTER TABLE coin_awards ADD COLUMN reason VARCHAR(600)")
+            if "revoked" not in award_columns:
+                connection.exec_driver_sql("ALTER TABLE coin_awards ADD COLUMN revoked BOOLEAN NOT NULL DEFAULT FALSE")
             if "negative" not in {column["name"] for column in inspect(connection).get_columns("coin_categories")}:
                 connection.exec_driver_sql("ALTER TABLE coin_categories ADD COLUMN negative BOOLEAN NOT NULL DEFAULT FALSE")
             attendance_columns = {column["name"] for column in inspect(connection).get_columns("attendance")}
