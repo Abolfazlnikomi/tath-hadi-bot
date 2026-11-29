@@ -61,9 +61,8 @@ STUDENT_MENU = [
     [MY_CLASSES_BUTTON, ATTENDANCE_BUTTON],
     ["📝 ثبت عدم حضور", COINS_STUDENT_BUTTON],
     [HOMEWORK_BUTTON, CONSULTATION_BUTTON],
-    ["📅 جلسات من"],
+    ["📅 جلسات من", "🎁 تخفیف‌های من"],
     [CONTACT_BUTTON, REFRESH_BUTTON],
-    ["🎁 تخفیف‌های من"],
 ]
 ADMIN_MENU = [
     ["🏫 کلاس‌ها", "➕ ایجاد کلاس"],

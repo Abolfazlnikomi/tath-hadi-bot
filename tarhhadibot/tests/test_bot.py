@@ -1255,6 +1255,8 @@ class BotTests(unittest.TestCase):
 
     def test_disabling_feature_refreshes_existing_student_keyboard(self):
         self.login_student()
+        meeting_row = [{"text": "📅 جلسات من"}, {"text": "🎁 تخفیف‌های من"}]
+        self.assertIn(meeting_row, self.last_payload_for(25)["reply_markup"]["keyboard"])
         self.callback("feature:discounts:0")
         self.assertNotIn("🎁 تخفیف‌های من", self.button_texts(self.last_payload_for(25)))
         self.callback("feature:attendance:0")
@@ -1268,7 +1270,7 @@ class BotTests(unittest.TestCase):
         self.assertIn("غیرفعال", self.latest_text())
         self.assertEqual(self.button_texts(self.last_payload_for(25)), remaining)
         self.callback("feature:discounts:1")
-        self.assertIn("🎁 تخفیف‌های من", self.button_texts(self.last_payload_for(25)))
+        self.assertIn(meeting_row, self.last_payload_for(25)["reply_markup"]["keyboard"])
 
     def test_my_classes_can_be_disabled_independently(self):
         owner = self.config.admin_id
