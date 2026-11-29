@@ -444,7 +444,7 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
         if state.data.get("mode", "").startswith("consultation_"):
             self.consultation_message(session, chat_id, user_id, state, text)
             return
-        if not admin and (state.data.get("mode") == "coins_adjust" or
+        if not admin and (state.data.get("mode") in ("coins_adjust", "coins_revoke_confirm") or
                           (state.data.get("mode") == "coins_confirm" and state.data.get("negative"))):
             self.coins_admin_message(session, chat_id, user_id, state, text)
             return

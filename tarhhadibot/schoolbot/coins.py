@@ -228,8 +228,8 @@ class CoinsMixin:
             self.set_state(state)
             self.say(session, chat_id, f"✅ «{category.title}»: {'−' if category.negative else '+'}{amount:,} سکه برای هر ثبت.",
                      _keyboard([[("مدیریت امتیازات", "coins:menu")]]))
-        elif mode == "coins_revoke":
-            self.say(session, chat_id, "برای کسر همان امتیاز، دکمهٔ «پس گرفتن همین امتیاز» را بزنید.")
+        elif mode == "coins_revoke_confirm":
+            self.say(session, chat_id, "برای پس گرفتن امتیاز، دکمهٔ «تأیید کسر امتیاز» یا «لغو» را بزنید.")
         else:
             self.say(session, chat_id, "برای ثبت امتیاز از دکمهٔ تأیید یا لغو استفاده کنید.")
 
@@ -404,12 +404,20 @@ class CoinsMixin:
                     self.say(session, chat_id, details + "\n\nتعداد جدید را بنویسید. در خط دوم می‌توانید توضیح بنویسید.",
                              _keyboard([[("لغو", f"coins:adjust:{classroom.id}:{award.id}")]]))
                     return
+                if action == "revoke":
+                    if award.negative:
+                        self.say(session, chat_id, "این گزینه فقط برای پس گرفتن امتیاز مثبت است.", _keyboard([[back]]))
+                        return
+                    nonce = secrets.token_hex(8)
+                    self.set_state(state, mode="coins_revoke_confirm", nonce=nonce, classroom_id=classroom.id,
+                                   student_id=student.id, award_id=award.id, amount=award.amount)
+                    self.say(session, chat_id, details + f"\n\nبا تأیید، دقیقاً {award.amount:,} سکه از موجودی کم می‌شود.",
+                             _keyboard([[("✅ تأیید کسر امتیاز", f"coins:confirmrevoke:{nonce}"),
+                                         ("لغو", f"coins:adjust:{classroom.id}:{award.id}")]]))
+                    return
                 rows = []
                 if not award.negative:
-                    nonce = secrets.token_hex(8)
-                    self.set_state(state, mode="coins_revoke", nonce=nonce, classroom_id=classroom.id,
-                                   student_id=student.id, award_id=award.id, amount=award.amount)
-                    rows.append([("پس گرفتن همین امتیاز", f"coins:confirmrevoke:{nonce}")])
+                    rows.append([("پس گرفتن همین امتیاز", f"coins:revoke:{classroom.id}:{award.id}")])
                 rows.extend([[("ویرایش دستی مقدار", f"coins:editaward:{classroom.id}:{award.id}")], [back]])
                 self.say(session, chat_id, details, _keyboard(rows))
                 return
@@ -520,8 +528,8 @@ class CoinsMixin:
 
     def _coins_confirm_revoke(self, session, chat_id, user_id, state, nonce):
         pending = state.data
-        if pending.get("mode") != "coins_revoke" or pending.get("nonce") != nonce:
-            self.say(session, chat_id, "درخواست معتبر نیست یا قبلاً پردازش شده است.")
+        if pending.get("mode") != "coins_revoke_confirm" or pending.get("nonce") != nonce:
+            self.say(session, chat_id, "این تأیید دیگر معتبر نیست. برای درخواست جدید، ثبت را دوباره باز کنید.")
             return
         self.set_state(state)
         room_id, student_id = pending["classroom_id"], pending["student_id"]
@@ -540,8 +548,13 @@ class CoinsMixin:
             self.say(session, chat_id, "مقدار امتیاز تغییر کرده است. ثبت را دوباره انتخاب کنید.", back)
             return
         award.revoked = True
+        session.flush()
+        balance = session.scalar(select(func.sum(NET_AMOUNT)).where(
+            CoinAward.student_id == student_id, CoinAward.classroom_id == room_id,
+        )) or 0
         self.audit(session, user_id, "coin_award_revoke", award_id=award.id, amount=award.amount)
-        self.say(session, chat_id, f"✅ همان {award.amount:,} سکه از موجودی دانش‌آموز کم شد. سابقهٔ این ثبت باقی می‌ماند.", back)
+        self.say(session, chat_id, f"✅ همان {award.amount:,} سکه از موجودی دانش‌آموز کم شد."
+                 f"\nموجودی جدید در این کلاس: {balance:,} سکه\nسابقهٔ این ثبت باقی می‌ماند.", back)
 
     def _coins_confirm(self, session, chat_id, user_id, state, nonce):
         pending = state.data

@@ -1051,28 +1051,41 @@ class BotTests(unittest.TestCase):
             selected_id, other_id = session.scalars(select(CoinAward.id).order_by(CoinAward.id)).all()
             session.get(CoinCategory, category_id).amount = 50
 
-        def click(label):
+        def button_data(label):
             rows = self.last_payload_for(owner)["reply_markup"]["inline_keyboard"]
-            self.callback(next(button["callback_data"] for row in rows for button in row if label in button["text"]))
+            return next(button["callback_data"] for row in rows for button in row if label in button["text"])
+
+        def click(label):
+            self.callback(button_data(label))
 
         self.callback("coins:menu")
         click("ویرایش امتیاز شخصی دانش آموز")
         click("ریاضی")
         click("0012345678")
         click(f"#{selected_id} |")
-        first_confirm = "coins:confirmrevoke:" + self.current_nonce()
         self.assertIn("مقدار: +15 سکه", self.latest_text())
         self.assertNotIn("تعداد جدید را بنویسید", self.latest_text())
-        click("بازگشت به امتیازهای دانش‌آموز")
+        self.assertNotIn("تأیید کسر امتیاز", self.latest_text())
+        start_revoke = button_data("پس گرفتن همین امتیاز")
+        click("پس گرفتن همین امتیاز")
+        self.assertIn("با تأیید، دقیقاً 15 سکه", self.latest_text())
+        first_confirm = button_data("تأیید کسر امتیاز")
+        self.message(COINS_STUDENT_BUTTON)
+        self.assertIn("موجودی: 30", self.latest_text())
+        click("لغو")
         self.callback(first_confirm)
         self.message(COINS_STUDENT_BUTTON)
         self.assertIn("موجودی: 30", self.latest_text())
 
-        self.callback(f"coins:adjust:{self.class_id}:{selected_id}")
-        confirm = "coins:confirmrevoke:" + self.current_nonce()
-        click("پس گرفتن همین امتیاز")
-        self.assertIn("همان 15 سکه", self.latest_text())
+        self.callback("coins:menu")
+        self.callback(start_revoke)
+        confirm = button_data("تأیید کسر امتیاز")
         self.callback(confirm)
+        self.assertIn("همان 15 سکه", self.latest_text())
+        self.assertIn("موجودی جدید در این کلاس: 15 سکه", self.latest_text())
+        self.callback(confirm)
+        self.callback(start_revoke)
+        self.assertIn("قبلاً پس گرفته شده", self.latest_text())
         self.callback(f"coins:adjust:{self.class_id}:{selected_id}")
         self.assertNotIn("پس گرفتن همین امتیاز", self.button_texts(self.last_payload_for(owner)))
         self.message(COINS_STUDENT_BUTTON)
@@ -1096,7 +1109,7 @@ class BotTests(unittest.TestCase):
         self.callback(self.coin_preview(self.coin_category()))
         with self.sessions() as session:
             award_id = session.scalars(select(CoinAward.id)).one()
-        self.callback(f"coins:adjust:{self.class_id}:{award_id}")
+        self.callback(f"coins:revoke:{self.class_id}:{award_id}")
         confirm = "coins:confirmrevoke:" + self.current_nonce()
         with self.sessions.begin() as session:
             session.get(CoinAward, award_id).amount = 20
