@@ -229,7 +229,7 @@ class CoinsMixin:
             self.say(session, chat_id, f"✅ «{category.title}»: {'−' if category.negative else '+'}{amount:,} سکه برای هر ثبت.",
                      _keyboard([[("مدیریت امتیازات", "coins:menu")]]))
         elif mode == "coins_revoke":
-            self.say(session, chat_id, "برای پس گرفتن امتیاز، از دکمهٔ تأیید یا لغو استفاده کنید.")
+            self.say(session, chat_id, "برای کسر همان امتیاز، دکمهٔ «پس گرفتن همین امتیاز» را بزنید.")
         else:
             self.say(session, chat_id, "برای ثبت امتیاز از دکمهٔ تأیید یا لغو استفاده کنید.")
 
@@ -241,7 +241,7 @@ class CoinsMixin:
         _, action, *args = data.split(":")
         admin = is_admin(session, user_id, self.config.admin_id)
         if not admin and action not in ("class", "categories", "students", "preview", "confirm", "negative", "custom", "deduct",
-                                        "history", "personal", "records", "adjust", "revoke", "confirmrevoke"):
+                                        "history", "personal", "records", "adjust", "editaward", "revoke", "confirmrevoke"):
             self.say(session, chat_id, "دسترسی مجاز نیست.")
             return
         if action == "confirm":
@@ -268,7 +268,7 @@ class CoinsMixin:
         lengths = {"manage": 1, "managepositive": 1, "managenegative": 1,
                    "classes": 1, "editclasses": 1, "edit": 1, "class": 1, "categories": 2,
                    "students": 3, "preview": 3, "report": 1, "negative": 2, "custom": 2,
-                   "deduct": 2, "history": 2, "personal": 2, "records": 3, "adjust": 2, "revoke": 2}
+                   "deduct": 2, "history": 2, "personal": 2, "records": 3, "adjust": 2, "editaward": 2, "revoke": 2}
         if lengths.get(action) != len(args) or not all(re.fullmatch(r"[0-9]{1,10}", arg) for arg in args):
             return
         ids = tuple(map(int, args))
@@ -376,7 +376,7 @@ class CoinsMixin:
                              "سابقه‌ای ثبت نشده است.",
                              lambda award: (f"{'−' if award.negative else '+'}{award.amount} | {session.get(Student, award.student_id).full_name[:45]}",
                                             f"coins:adjust:{classroom.id}:{award.id}"), f"coins:class:{classroom.id}")
-        elif action in ("deduct", "adjust", "revoke"):
+        elif action in ("deduct", "adjust", "editaward", "revoke"):
             award = None if action == "deduct" else session.get(CoinAward, ids[1])
             if action != "deduct" and (award is None or award.classroom_id != classroom.id):
                 return
@@ -394,20 +394,19 @@ class CoinsMixin:
                 if award.revoked:
                     self.say(session, chat_id, details + "\nاین امتیاز قبلاً پس گرفته شده است.", _keyboard([[back]]))
                     return
-                if action == "revoke":
-                    if award.negative:
-                        return
+                if action == "editaward":
+                    self.set_state(state, mode="coins_adjust", classroom_id=classroom.id, student_id=student.id, award_id=award.id)
+                    self.say(session, chat_id, details + "\n\nتعداد جدید را بنویسید. در خط دوم می‌توانید توضیح بنویسید.",
+                             _keyboard([[("لغو", f"coins:adjust:{classroom.id}:{award.id}")]]))
+                    return
+                rows = []
+                if not award.negative:
                     nonce = secrets.token_hex(8)
                     self.set_state(state, mode="coins_revoke", nonce=nonce, classroom_id=classroom.id,
                                    student_id=student.id, award_id=award.id, amount=award.amount)
-                    self.say(session, chat_id, details + f"\n\nهمین {award.amount:,} سکه از موجودی دانش‌آموز کم شود؟",
-                             _keyboard([[("تأیید پس گرفتن", f"coins:confirmrevoke:{nonce}"),
-                                         ("لغو", f"coins:adjust:{classroom.id}:{award.id}")]]))
-                    return
-                self.set_state(state, mode="coins_adjust", classroom_id=classroom.id, student_id=student.id, award_id=award.id)
-                rows = [[("پس گرفتن همین امتیاز", f"coins:revoke:{classroom.id}:{award.id}")]] if not award.negative else []
-                self.say(session, chat_id, details + "\n\nبرای ویرایش، تعداد جدید را بنویسید. در خط دوم می‌توانید توضیح بنویسید.",
-                         _keyboard(rows + [[back]]))
+                    rows.append([("پس گرفتن همین امتیاز", f"coins:confirmrevoke:{nonce}")])
+                rows.extend([[("ویرایش دستی مقدار", f"coins:editaward:{classroom.id}:{award.id}")], [back]])
+                self.say(session, chat_id, details, _keyboard(rows))
                 return
             self.set_state(state, mode="coins_adjust", classroom_id=classroom.id, student_id=student.id,
                            award_id=None)

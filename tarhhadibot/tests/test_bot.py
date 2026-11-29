@@ -428,6 +428,9 @@ class BotTests(unittest.TestCase):
         with self.sessions() as session:
             award_id = session.scalars(select(CoinAward.id)).one()
         self.callback(f"coins:adjust:{self.class_id}:{award_id}")
+        rows = self.last_payload_for(owner)["reply_markup"]["inline_keyboard"]
+        self.callback(next(button["callback_data"] for row in rows for button in row
+                           if button["text"] == "ویرایش دستی مقدار"))
         self.message("۲۰", user=owner)
         self.callback(f"coins:deduct:{self.class_id}:{self.student_id}")
         self.message("۷\nتمرین تحویل نشد", user=owner)
@@ -1033,17 +1036,17 @@ class BotTests(unittest.TestCase):
         click("ریاضی")
         click("0012345678")
         click(f"#{selected_id} |")
-        click("پس گرفتن همین امتیاز")
         first_confirm = "coins:confirmrevoke:" + self.current_nonce()
-        self.assertIn("همین 15 سکه", self.latest_text())
-        click("لغو")
+        self.assertIn("مقدار: +15 سکه", self.latest_text())
+        self.assertNotIn("تعداد جدید را بنویسید", self.latest_text())
+        click("بازگشت به امتیازهای دانش‌آموز")
         self.callback(first_confirm)
         self.message(COINS_STUDENT_BUTTON)
         self.assertIn("موجودی: 30", self.latest_text())
 
-        self.callback(f"coins:revoke:{self.class_id}:{selected_id}")
+        self.callback(f"coins:adjust:{self.class_id}:{selected_id}")
         confirm = "coins:confirmrevoke:" + self.current_nonce()
-        click("تأیید پس گرفتن")
+        click("پس گرفتن همین امتیاز")
         self.assertIn("همان 15 سکه", self.latest_text())
         self.callback(confirm)
         self.callback(f"coins:adjust:{self.class_id}:{selected_id}")
@@ -1069,7 +1072,7 @@ class BotTests(unittest.TestCase):
         self.callback(self.coin_preview(self.coin_category()))
         with self.sessions() as session:
             award_id = session.scalars(select(CoinAward.id)).one()
-        self.callback(f"coins:revoke:{self.class_id}:{award_id}")
+        self.callback(f"coins:adjust:{self.class_id}:{award_id}")
         confirm = "coins:confirmrevoke:" + self.current_nonce()
         with self.sessions.begin() as session:
             session.get(CoinAward, award_id).amount = 20
