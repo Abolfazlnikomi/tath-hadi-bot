@@ -5,7 +5,6 @@ from datetime import timedelta
 
 from . import excel
 from .api import BaleError
-from .education_access import MENTOR_PANEL
 from .education_models import Mentor, MentorRegistration
 from .models import LoginThrottle, utcnow
 
@@ -113,4 +112,4 @@ class MentorRegistrationMixin:
         self.set_state(state)
         self.audit(session, user_id, "mentor_activate")
         self.say(session, chat_id, f"🌱 {registration.name} عزیز، به پنل مربیان خوش آمدید. کلاس‌ها پس از تخصیص ادمین نمایش داده می‌شوند.",
-                 {"keyboard": [[{"text": MENTOR_PANEL}]], "resize_keyboard": True})
+                 self.mentor_menu(session))

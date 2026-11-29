@@ -22,7 +22,7 @@ from .models import (
     Attendance, Audit, Classroom, Conversation, Discount, Enrollment, GlobalDiscount, LoginThrottle, Outbox, Setting,
     Student, utcnow,
 )
-from .parent_meetings import PARENT_BUTTON, ParentMeetingsMixin
+from .parent_meetings import MENTOR_MEETING_BUTTON, PARENT_BUTTON, ParentMeetingsMixin
 from .preferences import is_admin, records_button, records_title, save_setting
 from .reminders import SmartRemindersMixin
 from .service import (
@@ -34,6 +34,14 @@ REFRESH_BUTTON = "🔄 به‌روزرسانی بات"
 STUDENT_LOGIN_PHONES = {"student_login_father": "پدر", "student_login_mother": "مادر"}
 STUDENT_ID_PROMPT = "لطفاً کد ملی ۱۰ رقمی خود را ارسال کنید."
 ARCHIVED_STUDENTS_BUTTON = ("پرونده‌های غیرفعال و قدیمی", "archived_students:0")
+ADMIN_SETTINGS_BUTTON = "⚙️ تنظیمات و دسترسی‌ها"
+ADMIN_SETTINGS = {
+    "admins": "👥 مدیریت ادمین‌ها",
+    "mentors": MENTOR_ADMIN,
+    "features": "⚙️ امکانات بات",
+    "contacts": "⚙️ تنظیم راه‌های ارتباطی",
+    "records": "🎁 نام بخش تخفیف/رکوردها",
+}
 
 
 def is_refresh(text):
@@ -52,17 +60,13 @@ STUDENT_MENU = [
 ]
 ADMIN_MENU = [
     ["🏫 کلاس‌ها", "➕ ایجاد کلاس"],
+    [MENTOR_PANEL, "👤 مدیریت دانش‌آموز"],
+    ["📅 جلسات", CONSULTATION_BUTTON],
     ["📢 پیام همگانی", "📋 گزارش درخواست‌های عدم حضور"],
-    ["📊 وضعیت ارسال‌ها", "👤 مدیریت دانش‌آموز"],
-    ["⚙️ امکانات بات", "⚙️ تنظیم راه‌های ارتباطی"],
-    ["👥 مدیریت ادمین‌ها", "🎁 نام بخش تخفیف/رکوردها"],
-    [DISCOUNTS_ADMIN_BUTTON],
-    ["☎️ راه‌های ارتباطی", "لغو"],
-    [COINS_ADMIN_BUTTON],
-    [MENTOR_ADMIN, MENTOR_PANEL],
-    ["📅 جلسات", REFRESH_BUTTON],
-    [REMINDER_BUTTON],
-    [CONSULTATION_BUTTON],
+    [REMINDER_BUTTON, "📊 وضعیت ارسال‌ها"],
+    [DISCOUNTS_ADMIN_BUTTON, COINS_ADMIN_BUTTON],
+    [ADMIN_SETTINGS_BUTTON, "☎️ راه‌های ارتباطی"],
+    [REFRESH_BUTTON, "لغو"],
 ]
 
 
@@ -115,10 +119,9 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
     def menu(self, session, admin=False, user_id=None):
         markup = reply(admin)
         if not admin and user_id is not None and mentor_active(session, user_id):
-            markup["keyboard"].append([{"text": MENTOR_PANEL}])
+            markup["keyboard"].extend(self.mentor_menu(session)["keyboard"][:1])
         markup["keyboard"] = [
-            [button for button in row if enabled(session, TEXT_FEATURES.get(button["text"], ""))
-             and (button["text"] != "👥 مدیریت ادمین‌ها" or user_id == self.config.admin_id)]
+            [button for button in row if enabled(session, TEXT_FEATURES.get(button["text"], ""))]
             for row in markup["keyboard"]
         ]
         markup["keyboard"] = [row for row in markup["keyboard"] if row]
@@ -129,6 +132,18 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
         if not markup["keyboard"]:
             return {"remove_keyboard": True}
         return markup
+
+    def mentor_menu(self, session):
+        row = [{"text": MENTOR_PANEL}]
+        if enabled(session, "meetings"):
+            row.append({"text": MENTOR_MEETING_BUTTON})
+        return {"keyboard": [row, [{"text": REFRESH_BUTTON}, {"text": "لغو"}]], "resize_keyboard": True}
+
+    def admin_settings_menu(self, session, chat_id, user_id):
+        rows = [[(label, f"settings:{key}")] for key, label in ADMIN_SETTINGS.items()
+                if (key != "admins" or user_id == self.config.admin_id)
+                and enabled(session, TEXT_FEATURES.get(label, ""))]
+        self.say(session, chat_id, "تنظیمات و دسترسی‌های مدیریت", inline(rows))
 
     def refresh_student_menus(self, session):
         students = session.scalars(select(Student).where(Student.active.is_(True), Student.chat_id.is_not(None)))
@@ -150,6 +165,7 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
             navigation.append(("بعدی", f"admins:{page + 1}"))
         if navigation:
             rows.append(navigation)
+        rows.append([("بازگشت به تنظیمات و دسترسی‌ها", "settings:menu")])
         self.say(session, chat_id,
                  f"مدیر اصلی: {self.config.admin_id}\nمدیر اصلی قابل حذف نیست. ادمین‌های دیگر به مدیریت بات دسترسی دارند، نه مدیریت ادمین‌ها.",
                  inline(rows))
@@ -248,7 +264,7 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
             if data.startswith("hw:"):
                 self.student_homework_callback(session, chat_id, user_id, state, data)
                 return
-            if data.startswith("pf:"):
+            if data.startswith(("pf:", "mf:")):
                 self.parent_meeting_participant(session, chat_id, user_id, data)
                 return
             if data.startswith("cf:"):
@@ -276,7 +292,7 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
             if data.startswith("mi:"):
                 self.mentor_import(session, chat_id, user_id, state, data[3:])
                 return
-            if data.startswith("pm:"):
+            if data.startswith(("pm:", "mm:")):
                 self.parent_meeting_admin(session, chat_id, user_id, state, data)
                 return
             if data.startswith("mt:"):
@@ -321,6 +337,16 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
             else:
                 self.parent_meeting_participant(session, chat_id, user_id, "pf:list:0")
             return
+        if text in (MENTOR_MEETING_BUTTON, "/mentor_meetings"):
+            if admin and text == MENTOR_MEETING_BUTTON:
+                self.parent_meeting_admin(session, chat_id, user_id, state, "mm:list:0")
+            else:
+                self.parent_meeting_participant(session, chat_id, user_id, "mf:list:0")
+            return
+        if admin and text == ADMIN_SETTINGS_BUTTON:
+            self.set_state(state)
+            self.admin_settings_menu(session, chat_id, user_id)
+            return
         if text == "/mentor":
             self.set_state(state, mode="mentor_login")
             self.say(session, chat_id, "کد ملی، شماره تماس و کد فعال‌سازی مربی را در یک پیام یا سه خط بفرستید.")
@@ -341,8 +367,7 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
         if mentor and (is_refresh(text) or text in ("/start", "/cancel", "لغو", "منوی اصلی")):
             self.set_state(state)
             markup = (self.menu(session, user_id=user_id) if bound_student(session, user_id, chat_id) is not None
-                      else {"keyboard": [[{"text": MENTOR_PANEL}, {"text": REFRESH_BUTTON}], [{"text": "لغو"}]],
-                            "resize_keyboard": True})
+                      else self.mentor_menu(session))
             self.say(session, chat_id, "برای مشاهده کلاس‌ها «پنل آموزشی» را بزنید.", markup)
             return
         if is_refresh(text):
@@ -687,7 +712,7 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
             [("بارگذاری کاربران", f"upload:students:{identifier}")],
             [("اکسل حضور و غیاب امروز", f"export:attendance:{identifier}")],
             [("بارگذاری حضور و غیاب", f"upload:attendance:{identifier}")],
-            [("ثبت حضور و غیاب داخل بات", f"attend:{identifier}")],
+            [("ثبت / ویرایش حضور و غیاب", f"ed:attendance:{identifier}")] if enabled(session, "attendance") else [],
             [(f"🎁 مدیریت {title}", f"discount_class:{identifier}")],
             [(f"ثبت رکورد در {title}", f"record:{identifier}")],
             [("🪙 ثبت سکه", f"coins:categories:{identifier}:0"),
@@ -1016,6 +1041,19 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
     def callback(self, session, chat_id, user_id, state, data):
         parts = data.split(":")
         action = parts[0]
+        if action == "settings" and len(parts) == 2:
+            key = parts[1]
+            if key == "menu":
+                self.set_state(state)
+                self.admin_settings_menu(session, chat_id, user_id)
+            elif key == "mentors":
+                self.education_callback(session, chat_id, user_id, state, True, "ed:manage:0")
+            elif key in ADMIN_SETTINGS:
+                label = ADMIN_SETTINGS[key]
+                if self.allow(session, chat_id, [TEXT_FEATURES[label]] if label in TEXT_FEATURES else []):
+                    self.set_state(state)
+                    self.admin_message(session, chat_id, user_id, state, {}, label)
+            return
         if action in ("admins", "admin_add", "admin_remove") or (
                 action == "confirm" and state.data.get("mode") == "confirm_admin"):
             if user_id != self.config.admin_id:

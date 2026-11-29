@@ -11,8 +11,8 @@ from .education_models import GuardianAccount, GuardianLink
 from .features import enabled
 from .meetings import keyboard, parse_start, utc
 from .models import Base, Classroom, Enrollment, Outbox, Student, utcnow
-from .parent_meeting_models import ParentMeeting, ParentMeetingClass
-from .parent_meetings import detail, local_time, time_prompt
+from .parent_meeting_models import MentorMeeting, ParentMeeting, ParentMeetingClass
+from .parent_meetings import audience_filter, detail, local_time, time_prompt
 from .preferences import is_admin
 
 
@@ -48,7 +48,8 @@ def reminder_targets(classrooms, audience):
 
 def active_reminder_meeting(session, meeting_id, revision, now):
     meeting = session.get(ParentMeeting, meeting_id)
-    if (enabled(session, "meetings") and meeting and not meeting.cancelled and meeting.revision == revision
+    if (enabled(session, "meetings") and meeting and session.get(MentorMeeting, meeting_id) is None
+            and not meeting.cancelled and meeting.revision == revision
             and utc(meeting.starts_at) > now):
         return meeting
     return None
@@ -98,7 +99,7 @@ class SmartRemindersMixin:
             if page is not None:
                 self.set_state(state)
                 self.education_page(session, chat_id, select(ParentMeeting).where(
-                    ParentMeeting.cancelled.is_(False), ParentMeeting.starts_at > utcnow(),
+                    ParentMeeting.cancelled.is_(False), ParentMeeting.starts_at > utcnow(), audience_filter(False),
                 ).order_by(ParentMeeting.starts_at, ParentMeeting.id), page[0], "sr:meetings",
                     "جلسهٔ والدین را انتخاب کنید.",
                     lambda item: (f"{item.topic[:50]} | {local_time(item.starts_at)}", f"sr:pick:{item.id}"),

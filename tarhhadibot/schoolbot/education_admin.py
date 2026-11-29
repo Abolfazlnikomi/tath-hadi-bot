@@ -32,7 +32,8 @@ class EducationAdminMixin:
                                 lambda mentor: (f"{'فعال' if mentor.active else 'غیرفعال'} | {mentor.name}",
                                                 f"ed:mentor:{mentor.user_id}"),
                                 [("➕ ثبت‌نام مربیان با اکسل", "ed:uploadmentor"), ("ثبت دستی با شناسه بله", "ed:add"), ("🎓 کلاس‌ها", "ed:classes:0"),
-                                 ("ارجاع‌های باز همه کلاس‌ها", "ed:referralqueue:0")])
+                                 ("ارجاع‌های باز همه کلاس‌ها", "ed:referralqueue:0"),
+                                 ("بازگشت به تنظیمات و دسترسی‌ها", "settings:menu")])
             return
         if action == "uploadmentor":
             self.mentor_template(session, chat_id, state)

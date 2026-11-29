@@ -1,8 +1,9 @@
 import base64
 import os
 import unittest
-from datetime import timedelta
+from datetime import date, datetime, timedelta
 from io import BytesIO
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from openpyxl import load_workbook
@@ -615,8 +616,19 @@ class BotTests(unittest.TestCase):
         self.assertIn("مجاز نیست", self.latest_text())
         self.callback(f"ed:roll:{self.class_id}", user=41)
         nonce = self.current_nonce(41)
-        self.callback(f"ed:rollall:{nonce}:0", user=41)
-        self.callback(f"ed:rollmark:{nonce}:{self.student_id}:0", user=41)
+        self.assertEqual(self.button_texts(self.last_payload_for(41))[:3], ["1. دانش آموز", "حاضر", "غایب"])
+        self.callback(f"ed:rollreview:{nonce}", user=41)
+        self.assertEqual(self.current_nonce(41), nonce)
+        self.callback(f"ed:rollmark:{nonce}:{self.student_id}:0:0", user=41)
+        self.callback(f"ed:rollreview:{nonce}", user=41)
+        self.assertIn("تأیید نهایی", self.button_texts(self.last_payload_for(41)))
+        preview_nonce = self.current_nonce(41)
+        self.callback(f"ed:rolledit:{preview_nonce}", user=41)
+        self.callback(f"ed:confirm:{preview_nonce}", user=41)
+        with self.sessions() as session:
+            self.assertIsNone(session.scalar(select(Attendance)))
+        nonce = self.current_nonce(41)
+        self.callback(f"ed:rollmark:{nonce}:{self.student_id}:0:1", user=41)
         self.callback(f"ed:rollreview:{nonce}", user=41)
         self.confirm_education(41)
         with self.sessions() as session:
@@ -635,6 +647,33 @@ class BotTests(unittest.TestCase):
         self.confirm_education()
         with self.sessions() as session:
             self.assertTrue(session.get(AbsenceFollowup, attendance_id).resolved)
+
+    def test_education_can_correct_saved_attendance_by_date(self):
+        self.educational_fixture(permissions=("attendance",))
+        past = excel.today()[0] - timedelta(days=1)
+        with self.sessions.begin() as session:
+            session.add(Attendance(classroom_id=self.class_id, student_id=self.student_id,
+                                   session_date=past, jalali_date="1405/01/01", status="غایب"))
+        self.callback(f"ed:rollhistory:{self.class_id}:0", user=41)
+        callback = self.last_payload_for(41)["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+        self.assertEqual(callback, f"ed:rollday:{self.class_id}:{past.toordinal()}")
+        self.callback(callback, user=41)
+        self.assertIn("✅ غایب", self.button_texts(self.last_payload_for(41)))
+        nonce = self.current_nonce(41)
+        self.callback(f"ed:rollmark:{nonce}:{self.student_id}:0:0", user=41)
+        self.callback(f"ed:rollreview:{nonce}", user=41)
+        self.confirm_education(41)
+        with self.sessions() as session:
+            attendance = session.scalars(select(Attendance)).one()
+            self.assertEqual((attendance.session_date, attendance.status), (past, "حاضر"))
+
+    def test_absence_excel_dates_are_jalali(self):
+        item = SimpleNamespace(id=1, student=None, classroom=None, reason=None,
+                               absence_date=date(2024, 3, 20), created_at=datetime(2024, 3, 19, 21))
+        workbook = load_workbook(BytesIO(excel.export_absences_excel([item])))
+        self.assertEqual(workbook.active["E2"].value, "1403/01/01")
+        self.assertEqual(workbook.active["G2"].value, "1403/01/01 00:30")
+        workbook.close()
 
     def test_education_homework_submission_private_feedback_and_membership(self):
         other = self.educational_fixture(permissions=("homework",))

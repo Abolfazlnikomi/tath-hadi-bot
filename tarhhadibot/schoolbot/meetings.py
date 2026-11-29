@@ -137,7 +137,8 @@ class MeetingsMixin:
             query = query.join(MeetingInvite).where(MeetingInvite.student_id == student.id, Meeting.cancelled.is_(False))
         items = list(session.scalars(query.order_by(Meeting.starts_at.desc(), Meeting.id.desc())
                                      .offset(page * PAGE_SIZE).limit(PAGE_SIZE + 1)))
-        rows = [[("📅 جلسات والدین", "pm:list:0")], [("➕ ثبت جلسه برای دانش‌آموزان", "mt:classes:0")]] if student is None else []
+        rows = [[("📅 جلسات والدین", "pm:list:0"), ("📅 جلسات مربیان", "mm:list:0")],
+                [("➕ ثبت جلسه برای دانش‌آموزان", "mt:classes:0")]] if student is None else []
         prefix = "mt:list" if student is None else "my:page"
         if student is None:
             rows.extend([(f"{'لغوشده | ' if item.cancelled else ''}{item.topic[:62]}", f"mt:view:{item.id}")] for item in items[:PAGE_SIZE])

@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import datetime, timezone
 from io import BytesIO
 from re import compile as compile_pattern
 from zipfile import ZipFile
@@ -240,7 +240,7 @@ def export_absences_excel(absences):
     ws.title = "درخواست‌های عدم حضور"
     ws.sheet_view.rightToLeft = True
 
-    headers = ["شناسه", "نام و نام خانوادگی", "کد ملی", "کلاس", "تاریخ غیبت", "علت / توضیحات", "تاریخ ثبت درخواست"]
+    headers = ["شناسه", "نام و نام خانوادگی", "کد ملی", "کلاس", "تاریخ غیبت (شمسی)", "علت / توضیحات", "تاریخ ثبت درخواست (شمسی، تهران)"]
     ws.append(headers)
 
     # استایل سرستون‌ها مشابه تابع workbook
@@ -252,15 +252,19 @@ def export_absences_excel(absences):
         cell.alignment = Alignment(horizontal="center", vertical="center")
 
     # درج داده‌ها
+    tehran = ZoneInfo("Asia/Tehran")
     for item in absences:
+        created = item.created_at
+        if created is not None and created.tzinfo is None:
+            created = created.replace(tzinfo=timezone.utc)
         ws.append([
             item.id,
             getattr(item.student, "full_name", "-"),
             getattr(item.student, "national_id", "-"),
             getattr(item.classroom, "title", "-"),
-            item.absence_date,
+            jdatetime.date.fromgregorian(date=item.absence_date).strftime("%Y/%m/%d"),
             item.reason or "-",
-            item.created_at.strftime("%Y-%m-%d %H:%M") if item.created_at else "-",
+            jdatetime.datetime.fromgregorian(datetime=created.astimezone(tehran)).strftime("%Y/%m/%d %H:%M") if created else "-",
         ])
 
     # تنظیم خودکار عرض ستون‌ها

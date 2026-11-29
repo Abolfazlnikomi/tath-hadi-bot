@@ -13,6 +13,7 @@ from .service import apply_import, members
 
 ATTENDANCE_ROUTES = {
     "attendance": ("attendance", 2), "roll": ("attendance", 1),
+    "rollhistory": ("attendance", 2), "rollday": ("attendance", 2),
     "absences": ("attendance", 2), "referrals": ("attendance", 2),
     "absenceview": ("attendance", 2), "followup": ("attendance", 2), "resolve": ("attendance", 2),
 }
@@ -24,7 +25,18 @@ def _attendance_version(session, data):
         Attendance.classroom_id == data["classroom_id"], Attendance.session_date == date.fromisoformat(data["session_date"]),
     ))
     return {str(student_id): [status, updated_at.isoformat()] for student_id, status, updated_at in rows
-            if str(student_id) in data["statuses"]}
+            if student_id in data["roster"]}
+
+
+def _roll_roster(session, data):
+    roster = members(session, data["classroom_id"])
+    if data.get("history"):
+        recorded = set(session.scalars(select(Attendance.student_id).where(
+            Attendance.classroom_id == data["classroom_id"],
+            Attendance.session_date == date.fromisoformat(data["session_date"]),
+        )))
+        roster = [student for student in roster if student.id in recorded]
+    return roster
 
 
 class EducationAttendanceMixin:
@@ -34,21 +46,42 @@ class EducationAttendanceMixin:
         scope = (user_id, classroom_id, "attendance", 0)
         if action == "attendance":
             self.education_say(session, chat_id, "حضور و غیاب و پیگیری", [
-                [("ثبت گروهی حضور امروز", f"ed:roll:{classroom_id}")],
+                [("ثبت / ویرایش حضور و غیاب امروز", f"ed:roll:{classroom_id}")],
+                [("ویرایش سوابق حضور و غیاب", f"ed:rollhistory:{classroom_id}:0")],
                 [("غیبت‌های ثبت‌شده", f"ed:absences:{classroom_id}:0")],
                 [("ارجاع‌های باز", f"ed:referrals:{classroom_id}:0")],
                 [("بازگشت", f"ed:class:{classroom_id}")],
             ])
             return
-        if action == "roll":
-            roster = members(session, classroom_id)
-            if not roster:
-                self.say(session, chat_id, "این کلاس دانش‌آموز فعال ندارد.")
-                return
+        if action == "rollhistory":
+            from .education import jalali_day
+
+            query = select(Attendance.session_date).join(Student, Student.id == Attendance.student_id).join(
+                Enrollment, (Enrollment.student_id == Student.id) & (Enrollment.classroom_id == classroom_id),
+            ).where(Attendance.classroom_id == classroom_id, Student.active.is_(True),
+                    Attendance.session_date <= excel.today()[0]).distinct()
+            self.education_page(session, chat_id, query.order_by(Attendance.session_date.desc()), values[1],
+                                f"ed:rollhistory:{classroom_id}", "تاریخ حضور و غیاب را برای ویرایش انتخاب کنید.",
+                                lambda day: (jalali_day(day), f"ed:rollday:{classroom_id}:{day.toordinal()}"),
+                                [("بازگشت", back)], scope)
+            return
+        if action in ("roll", "rollday"):
             today, _ = excel.today()
-            self.set_state(state, mode="education_roll", operation="roll", classroom_id=classroom_id,
-                           session_date=today.isoformat(), roster=sorted(student.id for student in roster),
-                           statuses={}, nonce=secrets.token_hex(8))
+            history = action == "rollday"
+            if history and not 1 <= values[1] <= today.toordinal():
+                return
+            day = date.fromordinal(values[1]) if history else today
+            data = {"classroom_id": classroom_id, "session_date": day.isoformat(),
+                    "history": history and day != today, "back": f"ed:rollhistory:{classroom_id}:0" if history else back}
+            roster = _roll_roster(session, data)
+            if not roster:
+                self.say(session, chat_id, "برای این تاریخ دانش‌آموز فعال قابل ویرایش نیست." if history
+                         else "این کلاس دانش‌آموز فعال ندارد.")
+                return
+            data["roster"] = sorted(student.id for student in roster)
+            version = _attendance_version(session, data)
+            self.set_state(state, mode="education_roll", operation="roll", **data, attendance_version=version,
+                           statuses={key: value[0] for key, value in version.items()}, nonce=secrets.token_hex(8))
             self.education_roll_page(session, chat_id, user_id, state, roster, 0)
             return
         if action in ("absences", "referrals"):
@@ -107,62 +140,76 @@ class EducationAttendanceMixin:
         if start >= len(roster):
             return
         rows = []
-        for student in roster[start:start + ROLL_SIZE]:
+        lines = []
+        for index, student in enumerate(roster[start:start + ROLL_SIZE], start=start + 1):
             current = statuses.get(str(student.id), "انتخاب نشده")
-            rows.append([(f"{student.full_name} | {current}", f"ed:rollmark:{nonce}:{student.id}:{page}")])
+            lines.append(f"{index}. {student.full_name} — {current}")
+            rows.append([(f"{index}. {student.full_name}", "ed:rollname")] + [
+                (f"{'✅ ' if current == status else ''}{status}", f"ed:rollmark:{nonce}:{student.id}:{page}:{choice}")
+                for choice, status in enumerate(("حاضر", "غایب"))
+            ])
         nav = []
         if page:
             nav.append(("قبلی", f"ed:rollpage:{nonce}:{page - 1}"))
         if start + ROLL_SIZE < len(roster):
-            nav.append(("بعدی", f"ed:rollpage:{nonce}:{page + 1}"))
+            nav.append(("مابقی اسامی", f"ed:rollpage:{nonce}:{page + 1}"))
         if nav:
             rows.append(nav)
-        rows.extend([[("باقی‌مانده‌ها حاضر", f"ed:rollall:{nonce}:{page}")],
-                     [("مرور و تأیید", f"ed:rollreview:{nonce}"), ("لغو", f"ed:cancel:{nonce}")]])
+        rows.append([("مرور", f"ed:rollreview:{nonce}"), ("لغو", f"ed:cancel:{nonce}")])
         from .education import jalali_day
 
         jalali = jalali_day(date.fromisoformat(data["session_date"]))
         self.education_say(session, chat_id, f"حضور و غیاب {jalali} | {len(statuses)} از {len(roster)}"
-                           "\nبا زدن نام، وضعیت بین حاضر و غایب تغییر می‌کند.", rows,
+                           "\nوضعیت هر نفر را با دکمه‌های کنار نامش انتخاب کنید.\n" + "\n".join(lines), rows,
                            (user_id, data["classroom_id"], "attendance", 0))
 
     def education_roll_action(self, session, chat_id, user_id, state, action, args):
         data = state.data
-        roster = members(session, data["classroom_id"])
+        if "history" not in data:
+            self.set_state(state)
+            self.say(session, chat_id, "این فهرست قدیمی است؛ ثبت حضور و غیاب را دوباره شروع کنید.")
+            return
+        roster = _roll_roster(session, data)
         if sorted(student.id for student in roster) != data["roster"]:
             self.set_state(state)
             self.say(session, chat_id, "فهرست اعضا تغییر کرده است؛ ثبت را دوباره شروع کنید.")
             return
         statuses = dict(data["statuses"])
+        if action == "rolledit" and not args:
+            self.set_state(state, **{**data, "mode": "education_roll", "nonce": secrets.token_hex(8)})
+            self.education_roll_page(session, chat_id, user_id, state, roster, 0)
+            return
         if action == "rollreview" and not args:
             if len(statuses) != len(roster):
-                self.say(session, chat_id, "برای همه دانش‌آموزان وضعیت انتخاب کنید یا «باقی‌مانده‌ها حاضر» را بزنید.")
+                index = next(index for index, student in enumerate(roster) if str(student.id) not in statuses)
+                self.say(session, chat_id, "پیش از مرور، وضعیت همهٔ دانش‌آموزان را انتخاب کنید.")
+                self.education_roll_page(session, chat_id, user_id, state, roster, index // ROLL_SIZE)
                 return
-            present = sum(value == "حاضر" for value in statuses.values())
+            from .education import jalali_day
+
+            groups = {status: [student.full_name for student in roster if statuses[str(student.id)] == status]
+                      for status in ("حاضر", "غایب")}
+            summary = "\n\n".join(f"{status} ({len(names)}):\n" + ("\n".join(names) or "—") for status, names in groups.items())
             self.education_preview(session, chat_id, state, "roll",
-                                   f"حاضر: {present} | غایب: {len(roster) - present}\n"
-                                   "ثبت نهایی در سوابق حضور و غیاب و صف ارسال اعلان تأیید شود؟",
-                                   f"ed:attendance:{data['classroom_id']}:0", classroom_id=data["classroom_id"],
+                                   f"مرور حضور و غیاب {jalali_day(date.fromisoformat(data['session_date']))}\n\n{summary}",
+                                   data["back"], label="تأیید نهایی", edit=("ویرایش حاضرین و غایبین", "ed:rolledit"),
+                                   classroom_id=data["classroom_id"], history=data.get("history", False),
                                    session_date=data["session_date"], roster=data["roster"], statuses=statuses,
-                                   attendance_version=_attendance_version(session, data))
+                                   attendance_version=data["attendance_version"])
             return
-        if action == "rollreview":
+        if action not in ("rollmark", "rollpage"):
             return
-        values = identifiers(args, ID_MAX, ID_MAX) if action == "rollmark" else identifiers(args, ID_MAX)
+        values = identifiers(args, ID_MAX, ID_MAX, 1) if action == "rollmark" else identifiers(args, ID_MAX)
         if values is None:
             return
-        page = values[-1]
+        page = values[1] if action == "rollmark" else values[0]
         if page * ROLL_SIZE >= len(roster):
             return
         if action == "rollmark":
             student_id = values[0]
             if student_id not in {student.id for student in roster[page * ROLL_SIZE:(page + 1) * ROLL_SIZE]}:
                 return
-            key = str(student_id)
-            statuses[key] = "غایب" if statuses.get(key) == "حاضر" else "حاضر"
-        elif action == "rollall":
-            for student in roster:
-                statuses.setdefault(str(student.id), "حاضر")
+            statuses[str(student_id)] = ("حاضر", "غایب")[values[2]]
         self.set_state(state, **{**data, "statuses": statuses})
         self.education_roll_page(session, chat_id, user_id, state, roster, page)
 
@@ -179,7 +226,7 @@ class EducationAttendanceMixin:
     def education_attendance_commit(self, session, chat_id, user_id, data):
         classroom_id = data["classroom_id"]
         if data["operation"] == "roll":
-            roster = members(session, classroom_id)
+            roster = _roll_roster(session, data)
             if sorted(student.id for student in roster) != data["roster"] or _attendance_version(session, data) != data["attendance_version"]:
                 self.say(session, chat_id, "فهرست اعضا یا سوابق حضور تغییر کرده؛ دوباره وضعیت‌ها را ثبت کنید.")
                 return False

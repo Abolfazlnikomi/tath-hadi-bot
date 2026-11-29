@@ -31,12 +31,28 @@ class ParentMeetingClass(Base):
     classroom_id: Mapped[int] = mapped_column(ForeignKey("classrooms.id"), primary_key=True)
 
 
-class ParentMeetingStage(Base):
+class MentorMeeting(Base):
+    __tablename__ = "mentor_meetings"
+    meeting_id: Mapped[int] = mapped_column(ForeignKey("parent_meetings.id"), primary_key=True)
+
+
+class MeetingStageFields:
+    response: Mapped[str | None] = mapped_column(String(3))
+    responded_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    delivered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class ParentMeetingStage(MeetingStageFields, Base):
     __tablename__ = "parent_meeting_stages"
     meeting_id: Mapped[int] = mapped_column(ForeignKey("parent_meetings.id"), primary_key=True)
     revision: Mapped[int] = mapped_column(Integer, primary_key=True)
     guardian_id: Mapped[int] = mapped_column(ForeignKey("guardian_accounts.user_id"), primary_key=True)
     stage: Mapped[str] = mapped_column(String(10), primary_key=True)
-    response: Mapped[str | None] = mapped_column(String(3))
-    responded_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-    delivered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class MentorMeetingStage(MeetingStageFields, Base):
+    __tablename__ = "mentor_meeting_stages"
+    meeting_id: Mapped[int] = mapped_column(ForeignKey("parent_meetings.id"), primary_key=True)
+    revision: Mapped[int] = mapped_column(Integer, primary_key=True)
+    mentor_id: Mapped[int] = mapped_column(ForeignKey("mentors.user_id"), primary_key=True)
+    stage: Mapped[str] = mapped_column(String(10), primary_key=True)

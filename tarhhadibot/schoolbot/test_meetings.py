@@ -8,14 +8,14 @@ from openpyxl import load_workbook
 from sqlalchemy import create_engine, inspect, select
 
 from . import excel
-from .bot import REFRESH_BUTTON
+from .bot import ADMIN_SETTINGS_BUTTON, REFRESH_BUTTON
 from .config import Config
-from .education_models import GuardianAccount, GuardianLink
+from .education_models import GuardianAccount, GuardianLink, Mentor, MentorClass
 from .meetings import TEHRAN, schedule_reminders
 from .models import AbsenceRequest, Classroom, Conversation, Enrollment, Meeting, MeetingInvite, Outbox, Setting, Student, utcnow
 from .runtime import Runner
-from .parent_meetings import PHOTO_LIMIT, local_time, schedule_parent_meetings
-from .parent_meeting_models import MeetingSection, ParentMeeting, ParentMeetingStage
+from .parent_meetings import PHOTO_LIMIT, local_time, parent_delivery_stage, schedule_parent_meetings
+from .parent_meeting_models import MeetingSection, MentorMeetingStage, ParentMeeting, ParentMeetingStage
 
 
 class FakeAPI:
@@ -155,6 +155,49 @@ class MeetingTests(unittest.TestCase):
             self.assertTrue(session.get(ParentMeeting, meeting_id).cancelled)
             self.assertEqual(session.get(ParentMeetingStage, (meeting_id, 1, 201, "new")).response, "yes")
 
+    def test_mentor_meeting_invites_responses_and_access(self):
+        admin = self.runner.config.admin_id
+        with self.runner.sessions.begin() as session:
+            session.add_all([Mentor(user_id=301, name="مربی کلاس"), Mentor(user_id=302, name="مربی بیرون"),
+                             Mentor(user_id=303, name="مربی غیرفعال", active=False),
+                             GuardianAccount(user_id=201, chat_id=201), MeetingSection(title="آموزشی")])
+            session.flush()
+            section = session.scalar(select(MeetingSection.id))
+            session.add_all([MentorClass(mentor_id=301, classroom_id=self.room_id),
+                             MentorClass(mentor_id=303, classroom_id=self.room_id),
+                             GuardianLink(student_id=self.student_ids[0], guardian_id=201)])
+        self.send(admin, callback=f"mm:pick:{section}")
+        self.send(admin, callback=f"mm:toggle:{self.room_id}:0")
+        self.send(admin, callback="mm:next")
+        self.send(admin, f"برنامه مربیان\nسالن\n{local_time(utcnow() + timedelta(days=5))}")
+        self.send(admin, "-")
+        confirmation = self.last(admin)["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+        self.assertTrue(confirmation.startswith("mm:save:"))
+        self.send(admin, callback=confirmation)
+        with self.runner.sessions.begin() as session:
+            meeting_id = session.scalar(select(ParentMeeting.id))
+            invite = session.scalars(select(Outbox).where(Outbox.dedupe_key.like("pm:%"))).one()
+            self.assertEqual(invite.payload["chat_id"], 301)
+            stage = parent_delivery_stage(session, invite, utcnow())
+            self.assertIsInstance(stage, MentorMeetingStage)
+            stage.delivered_at = utcnow()
+            self.assertIsNone(session.scalar(select(ParentMeetingStage)))
+        self.send(201, callback=f"pf:view:{meeting_id}")
+        self.assertIn("در دسترس نیست", self.last(201)["text"])
+        self.send(302, callback=f"mf:view:{meeting_id}")
+        self.assertIn("در دسترس نیست", self.last(302)["text"])
+        self.send(301, "/mentor_meetings")
+        self.assertIn("آموزشی", self.last(301)["reply_markup"]["inline_keyboard"][0][0]["text"])
+        self.send(301, callback=f"mf:r:{meeting_id}:1:new:yes")
+        self.assertIn("ثبت شد", self.last(301)["text"])
+        self.send(admin, callback=f"mm:export:{meeting_id}")
+        book = load_workbook(BytesIO(base64.b64decode(self.last(admin, "sendDocument")["_file"]["content"])))
+        self.assertEqual(book["پاسخ جامع مربیان"]["D2"].value, "شرکت می‌کنم")
+        book.close()
+        self.send(admin, callback=f"mm:delete:{meeting_id}")
+        self.send(admin, callback=self.last(admin)["reply_markup"]["inline_keyboard"][0][0]["callback_data"])
+        self.assertIn("لغو جلسه", self.last(301)["text"])
+
     def test_class_and_reminders(self):
         meeting_id = self.create("a")
         with self.runner.sessions.begin() as session:
@@ -201,10 +244,15 @@ class MeetingTests(unittest.TestCase):
         self.send(admin, callback=f"mt:choose:{self.room_id}")
         self.send(admin, REFRESH_BUTTON)
         self.assertIn("📅 جلسات", buttons(admin))
-        self.assertIn("👥 مدیریت ادمین‌ها", buttons(admin))
+        self.assertIn(ADMIN_SETTINGS_BUTTON, buttons(admin))
         with self.runner.sessions.begin() as session:
             self.assertEqual(session.get(Conversation, admin).data["mode"], "meeting_topic")
             session.add(Setting(key="feature:meetings", value="0"))
+            session.add(Setting(key="admin:202", value="1"))
+        for user, allowed in ((admin, True), (202, False)):
+            self.send(user, ADMIN_SETTINGS_BUTTON)
+            rows = self.last(user)["reply_markup"]["inline_keyboard"]
+            self.assertEqual(any(button["callback_data"] == "settings:admins" for row in rows for button in row), allowed)
         self.send(101, "/refresh")
         self.assertIn(REFRESH_BUTTON, buttons(101))
         self.assertNotIn("📅 جلسات من", buttons(101))

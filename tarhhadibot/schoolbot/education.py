@@ -86,10 +86,13 @@ class EducationMixin(EducationAdminMixin, EducationAttendanceMixin, EducationHom
         self.set_state(state, mode="education_form", operation=operation, **fields)
         self.education_say(session, chat_id, prompt, [[("لغو", "ed:cancel")]], self._education_scope(state, operation, fields))
 
-    def education_preview(self, session, chat_id, state, operation, prompt, back, **fields):
+    def education_preview(self, session, chat_id, state, operation, prompt, back, *, label="تأیید", edit=None, **fields):
         nonce = secrets.token_hex(8)
         self.set_state(state, mode="education_confirm", operation=operation, nonce=nonce, back=back, **fields)
-        self.education_say(session, chat_id, prompt, [[("تأیید", f"ed:confirm:{nonce}"), ("لغو", f"ed:cancel:{nonce}")]],
+        rows = [[(label, f"ed:confirm:{nonce}"), ("لغو", f"ed:cancel:{nonce}")]]
+        if edit:
+            rows.append([(edit[0], f"{edit[1]}:{nonce}")])
+        self.education_say(session, chat_id, prompt, rows,
                            self._education_scope(state, operation, fields))
 
     def education_guardian_command(self, session, chat_id, user_id, subscribe):
@@ -156,9 +159,9 @@ class EducationMixin(EducationAdminMixin, EducationAttendanceMixin, EducationHom
                 self.set_state(state)
                 self.say(session, chat_id, "عملیات لغو شد.")
             return
-        if action in ("confirm", "rollpage", "rollmark", "rollall", "rollreview"):
+        if action in ("confirm", "rollpage", "rollmark", "rollreview", "rolledit"):
             pending = state.data
-            expected = "education_confirm" if action == "confirm" else "education_roll"
+            expected = "education_confirm" if action in ("confirm", "rolledit") else "education_roll"
             if not args or pending.get("mode") != expected or args[0] != pending.get("nonce"):
                 self.say(session, chat_id, "این درخواست منقضی شده یا قبلاً انجام شده است.")
                 return
@@ -168,7 +171,7 @@ class EducationMixin(EducationAdminMixin, EducationAttendanceMixin, EducationHom
             if action == "confirm" and len(args) == 1:
                 self.set_state(state)
                 self.education_commit(session, chat_id, user_id, state, pending)
-            elif action != "confirm":
+            elif action != "confirm" and (action != "rolledit" or pending["operation"] == "roll"):
                 self.education_roll_action(session, chat_id, user_id, state, action, args[1:])
             return
         if action not in ROUTES:
