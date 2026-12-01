@@ -118,11 +118,11 @@ class PlanningTests(unittest.TestCase):
             survey_id = survey.id
         self.send(101, callback=f"sv:open:{survey_id}")
         self.send(self.admin, callback="feature:surveys:0")
+        self.send(101, text="نباید ثبت شود")
+        self.assertIn("غیرفعال", self.last(101).payload["text"])
         for actor, label in ((101, SURVEY_BUTTON), (self.admin, SURVEY_ADMIN_BUTTON)):
             keyboard = self.last(actor).payload["reply_markup"]["keyboard"]
             self.assertNotIn(label, {button["text"] for row in keyboard for button in row})
-        self.send(101, text="نباید ثبت شود")
-        self.assertIn("غیرفعال", self.last(101).payload["text"])
         self.send(self.admin, callback=f"sa:export:{survey_id}")
         self.assertIn("غیرفعال", self.last(self.admin).payload["text"])
         with self.runner.sessions() as session:

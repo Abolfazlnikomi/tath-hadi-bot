@@ -66,7 +66,7 @@ STUDENT_MENU = [
     [HOMEWORK_BUTTON, CONSULTATION_BUTTON],
     [SURVEY_BUTTON],
     [MY_MEETINGS_BUTTON, "🎁 تخفیف‌های من"],
-    [CONTACT_BUTTON, REFRESH_BUTTON],
+    [CONTACT_BUTTON],
 ]
 ADMIN_MENU = [
     ["🏫 کلاس‌ها", "➕ ایجاد کلاس"],
@@ -78,7 +78,7 @@ ADMIN_MENU = [
     [PLAN_BUTTON, SURVEY_ADMIN_BUTTON],
     [BACKUP_BUTTON],
     [ADMIN_SETTINGS_BUTTON, "☎️ راه‌های ارتباطی"],
-    [REFRESH_BUTTON, "لغو"],
+    ["لغو"],
 ]
 
 
@@ -151,20 +151,13 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
         row = [{"text": ATTENDANCE_STAFF_BUTTON if restricted else MENTOR_PANEL}]
         if not restricted and enabled(session, "meetings"):
             row.append({"text": MENTOR_MEETING_BUTTON})
-        return {"keyboard": [row, [{"text": REFRESH_BUTTON}, {"text": "لغو"}]], "resize_keyboard": True}
+        return {"keyboard": [row, [{"text": "لغو"}]], "resize_keyboard": True}
 
     def admin_settings_menu(self, session, chat_id, user_id):
         rows = [[(label, f"settings:{key}")] for key, label in ADMIN_SETTINGS.items()
                 if (key != "admins" or user_id == self.config.admin_id)
                 and enabled(session, TEXT_FEATURES.get(label, ""))]
         self.say(session, chat_id, "تنظیمات و دسترسی‌های مدیریت", inline(rows))
-
-    def refresh_student_menus(self, session):
-        students = session.scalars(select(Student).where(Student.active.is_(True), Student.chat_id.is_not(None)))
-        admin_keys = set(session.scalars(select(Setting.key).where(Setting.key.startswith("admin:"))))
-        for student in students:
-            if student.bale_user_id != self.config.admin_id and f"admin:{student.bale_user_id}" not in admin_keys:
-                self.say(session, student.chat_id, "منوی شما به‌روز شد.", self.menu(session, user_id=student.bale_user_id))
 
     def admins_menu(self, session, chat_id, page=0):
         admins = list(session.scalars(select(Setting).where(Setting.key.startswith("admin:"))
@@ -339,12 +332,14 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
         raw_text = message.get("text")
         if not admin and not isinstance(raw_text, str):
             return
+        text = raw_text.strip() if isinstance(raw_text, str) else ""
+        text = STUDENT_ALIASES.get(text, text)
+        if is_refresh(text):
+            return
         if blocked:
             self.say(session, chat_id, "دسترسی دانش‌آموز به بات غیرفعال است؛ با مدیریت تماس بگیرید.",
                      {"remove_keyboard": True})
             return
-        text = raw_text.strip() if isinstance(raw_text, str) else ""
-        text = STUDENT_ALIASES.get(text, text)
         if admin and self.backup_gate(session, chat_id, user_id, state, text=text, document=message.get("document")):
             return
         if text.split(maxsplit=1)[:1] == ["/start"]:
@@ -357,7 +352,7 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
                 self.say(session, chat_id, "دسترسی مسئول حضور و غیاب غیرفعال است.", {"remove_keyboard": True})
             elif text in (ATTENDANCE_STAFF_BUTTON, MENTOR_PANEL, "/attendance"):
                 self.education_classes(session, chat_id, user_id, state, False)
-            elif text in ("/start", "/cancel", "لغو", "منوی اصلی") or is_refresh(text):
+            elif text in ("/start", "/cancel", "لغو", "منوی اصلی"):
                 self.set_state(state)
                 self.say(session, chat_id, "برای انتخاب کلاس، پنل حضور و غیاب را باز کنید.", self.mentor_menu(session, user_id))
             elif state.data.get("mode", "").startswith("education_"):
@@ -366,7 +361,7 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
                 self.say(session, chat_id, "این حساب فقط به پنل حضور و غیاب دسترسی دارد.", self.mentor_menu(session, user_id))
             return
         if state.data.get("mode") == "rsvp_reason":
-            reason = "" if is_refresh(text) or text in TEXT_FEATURES or text in (
+            reason = "" if text in TEXT_FEATURES or text in (
                 PARENT_BUTTON, MENTOR_MEETING_BUTTON, PLAN_BUTTON, SURVEY_BUTTON, SURVEY_ADMIN_BUTTON, "/polls", "/gantt",
             ) else text
             self.meeting_reason(session, chat_id, user_id, state, reason)
@@ -375,8 +370,6 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
             if text in ("/start", "/cancel", "لغو", "منوی اصلی"):
                 self.set_state(state)
                 self.say(session, chat_id, STUDENT_ID_PROMPT, {"remove_keyboard": True})
-            elif is_refresh(text):
-                self.student_phone_prompt(session, chat_id, state.data["mode"])
             else:
                 self.student_login_phone(session, chat_id, user_id, state, text)
             return
@@ -441,19 +434,11 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
         if text == HOMEWORK_BUTTON:
             self.student_homework_callback(session, chat_id, user_id, state, "hw:list:0")
             return
-        if mentor and (is_refresh(text) or text in ("/start", "/cancel", "لغو", "منوی اصلی")):
+        if mentor and text in ("/start", "/cancel", "لغو", "منوی اصلی"):
             self.set_state(state)
             markup = (self.menu(session, user_id=user_id) if bound_student(session, user_id, chat_id) is not None
                       else self.mentor_menu(session, user_id))
             self.say(session, chat_id, "برای مشاهده کلاس‌ها، پنل خودتان را باز کنید.", markup)
-            return
-        if is_refresh(text):
-            if not admin and session.scalar(select(Student.id).where(
-                Student.bale_user_id == user_id, Student.chat_id == chat_id, Student.active.is_(True),
-            )) is None:
-                self.say(session, chat_id, STUDENT_ID_PROMPT, {"remove_keyboard": True})
-                return
-            self.say(session, chat_id, "✅ منوی شما به‌روز شد.", self.menu(session, admin, user_id))
             return
         feature = "discounts" if text == records_button(session) else TEXT_FEATURES.get(text)
         if feature and not self.allow(session, chat_id, [feature]):
@@ -997,8 +982,6 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
             save_setting(session, "discounts_title", text)
             self.audit(session, user_id, "rename_records_section", title=text)
             self.set_state(state)
-            session.flush()
-            self.refresh_student_menus(session)
             self.say(session, chat_id, "نام بخش به‌روز شد؛ رکوردهای قبلی حفظ شدند.", self.menu(session, True, user_id))
         elif mode == "record_student":
             try:
@@ -1231,9 +1214,6 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
                 session.execute(update(Conversation).where(
                     Conversation.data["mode"].as_string().in_(("student_homework_form", "student_homework_confirm")),
                 ).values(data={}))
-            if feature in ("attendance", "discounts", "contacts", "coins", "consultations", "my_classes",
-                           "student_homework", "meetings", "my_meetings", "surveys"):
-                self.refresh_student_menus(session)
             self.feature_menu(session, chat_id)
             self.home(session, chat_id, True, user_id)
             return

@@ -219,7 +219,7 @@ class BotTests(unittest.TestCase):
         menu = self.last_payload_for(owner)["reply_markup"]["inline_keyboard"]
         self.assertIn({"text": "✅ فعال | مشاوره", "callback_data": "feature:consultations:0"},
                       [button for row in menu for button in row])
-        self.message("/refresh", user=student_user)
+        self.message("/start", user=student_user)
         self.assertIn(CONSULTATION_BUTTON, self.button_texts(self.last_payload_for(student_user)))
         self.message(CONSULTATION_BUTTON, user=student_user)
         self.assertEqual(["مشاوره تحصیلی | ریاضی"], self.button_texts(self.last_payload_for(student_user)))
@@ -239,6 +239,7 @@ class BotTests(unittest.TestCase):
         with self.sessions() as session:
             self.assertIsNone(session.get(ConsultationBooking, slot_id))
         self.callback("feature:consultations:1")
+        self.message(CONTACT_BUTTON, user=student_user)
         self.assertIn(CONSULTATION_BUTTON, self.button_texts(self.last_payload_for(student_user)))
         self.callback(confirmation, user=student_user)
         self.assertIn("ثبت شد", self.latest_text())
@@ -724,10 +725,13 @@ class BotTests(unittest.TestCase):
         self.message("هفتم", user=user)
         self.message("مدرسه هدایت", user=user)
 
-    def test_student_menu_pairs_contact_with_refresh(self):
+    def test_student_menu_keeps_contact_without_manual_refresh(self):
         self.login_student()
-        rows = self.last_payload_for(25)["reply_markup"]["keyboard"]
-        self.assertIn([{"text": CONTACT_BUTTON}, {"text": REFRESH_BUTTON}], rows)
+        payload = self.last_payload_for(25)
+        self.assertIn(CONTACT_BUTTON, self.button_texts(payload))
+        self.assertNotIn(REFRESH_BUTTON, self.button_texts(payload))
+        self.message(REFRESH_BUTTON)
+        self.assertEqual(self.last_payload_for(25), payload)
 
     def test_family_phones_and_mentor_coin_permissions_are_class_scoped(self):
         other = self.educational_fixture(permissions=("family", "coins"))
@@ -1408,23 +1412,24 @@ class BotTests(unittest.TestCase):
         self.message("/id", user=26)
         self.assertEqual(self.latest_text(), "شناسه عددی حساب شما: 26")
 
-    def test_disabling_feature_refreshes_existing_student_keyboard(self):
+    def test_disabling_features_updates_keyboard_on_next_reply_without_notification(self):
         self.login_student()
         meeting_row = [{"text": "📅 جلسات من"}, {"text": "🎁 تخفیف‌های من"}]
-        self.assertIn(meeting_row, self.last_payload_for(25)["reply_markup"]["keyboard"])
+        previous = self.last_payload_for(25)
+        self.assertIn(meeting_row, previous["reply_markup"]["keyboard"])
         self.callback("feature:discounts:0")
-        self.assertNotIn("🎁 تخفیف‌های من", self.button_texts(self.last_payload_for(25)))
         self.callback("feature:attendance:0")
         self.callback("feature:contacts:0")
-        self.assertIn(COINS_STUDENT_BUTTON, self.button_texts(self.last_payload_for(25)))
         self.callback("feature:coins:0")
         remaining = [MY_CLASSES_BUTTON, "📝 ثبت عدم حضور", HOMEWORK_BUTTON, CONSULTATION_BUTTON,
-                     SURVEY_BUTTON, "📅 جلسات من", REFRESH_BUTTON]
-        self.assertEqual(self.button_texts(self.last_payload_for(25)), remaining)
+                     SURVEY_BUTTON, "📅 جلسات من"]
+        self.assertEqual(self.last_payload_for(25), previous)
         self.message("🎁 تخفیف‌های من")
         self.assertIn("غیرفعال", self.latest_text())
         self.assertEqual(self.button_texts(self.last_payload_for(25)), remaining)
         self.callback("feature:discounts:1")
+        self.assertEqual(self.button_texts(self.last_payload_for(25)), remaining)
+        self.message("🎁 تخفیف‌های من")
         self.assertIn(meeting_row, self.last_payload_for(25)["reply_markup"]["keyboard"])
 
     def test_my_classes_can_be_disabled_independently(self):
@@ -1436,14 +1441,15 @@ class BotTests(unittest.TestCase):
         self.callback("feature:my_classes:0", user=25)
         self.assertIn("دسترسی مجاز نیست", self.latest_text())
         self.callback("feature:my_classes:0")
+        self.message(MY_CLASSES_BUTTON)
+        self.assertIn("غیرفعال", self.latest_text())
         keyboard = self.button_texts(self.last_payload_for(25))
         self.assertNotIn(MY_CLASSES_BUTTON, keyboard)
         self.assertIn(HOMEWORK_BUTTON, keyboard)
-        self.message(MY_CLASSES_BUTTON)
-        self.assertIn("غیرفعال", self.latest_text())
         self.message("🏫 کلاس‌ها", user=owner)
         self.assertIn("ریاضی", self.button_texts(self.last_payload_for(owner)))
         self.callback("feature:my_classes:1")
+        self.message(CONTACT_BUTTON)
         self.assertIn(MY_CLASSES_BUTTON, self.button_texts(self.last_payload_for(25)))
         self.message(MY_CLASSES_BUTTON)
         self.assertIn("ریاضی", self.latest_text())
@@ -1461,11 +1467,11 @@ class BotTests(unittest.TestCase):
         self.message("پاسخ تأییدنشده")
         nonce = self.current_nonce(25)
         self.callback("feature:student_homework:0")
+        self.message(HOMEWORK_BUTTON)
+        self.assertIn("غیرفعال", self.latest_text())
         keyboard = self.button_texts(self.last_payload_for(25))
         self.assertNotIn(HOMEWORK_BUTTON, keyboard)
         self.assertIn(MY_CLASSES_BUTTON, keyboard)
-        self.message(HOMEWORK_BUTTON)
-        self.assertIn("غیرفعال", self.latest_text())
         self.callback(f"hw:open:{homework_id}", user=25)
         self.assertIn("غیرفعال", self.latest_text())
         self.callback(f"hw:confirm:{nonce}", user=25)
@@ -1473,6 +1479,7 @@ class BotTests(unittest.TestCase):
         self.callback(f"ed:homework:{self.class_id}:0")
         self.assertTrue(any("تمرین" in label for label in self.button_texts(self.last_payload_for(owner))))
         self.callback("feature:student_homework:1")
+        self.message(CONTACT_BUTTON)
         self.assertIn(HOMEWORK_BUTTON, self.button_texts(self.last_payload_for(25)))
         self.callback(f"hw:confirm:{nonce}", user=25)
         self.assertIn("منقضی", self.latest_text())
@@ -1483,21 +1490,24 @@ class BotTests(unittest.TestCase):
 
     def test_rename_records_section_keeps_existing_data_and_refreshes_menu(self):
         self.login_student()
+        previous = self.last_payload_for(25)
         with self.sessions.begin() as session:
             apply_import(session, self.pending("discounts"))
         self.message("🎁 نام بخش تخفیف/رکوردها", user=self.config.admin_id)
         self.message("نتایج و دوره‌ها", user=self.config.admin_id)
-        payload = self.last_payload_for(25)
-        self.assertIn("🎁 نتایج و دوره‌ها", self.button_texts(payload))
-        self.assertNotIn("🎁 تخفیف‌های من", self.button_texts(payload))
+        self.assertEqual(self.last_payload_for(25), previous)
         self.callback(f"class:{self.class_id}")
         self.assertIn("ثبت رکورد در نتایج و دوره‌ها", self.button_texts(self.last_payload_for(self.config.admin_id)))
         self.message("🎁 نتایج و دوره‌ها")
         self.assertIn("OFF-20", self.latest_text())
         self.assertIn("نتایج و دوره‌ها", self.latest_text())
+        payload = self.last_payload_for(25)
+        self.assertIn("🎁 نتایج و دوره‌ها", self.button_texts(payload))
+        self.assertNotIn("🎁 تخفیف‌های من", self.button_texts(payload))
         self.callback("feature:discounts:0")
-        self.assertNotIn("🎁 نتایج و دوره‌ها", self.button_texts(self.last_payload_for(25)))
+        self.assertEqual(self.last_payload_for(25), payload)
         self.message("🎁 نتایج و دوره‌ها")
+        self.assertNotIn("🎁 نتایج و دوره‌ها", self.button_texts(self.last_payload_for(25)))
         self.assertIn("غیرفعال", self.latest_text())
         self.assertNotIn("OFF-20", self.latest_text())
 
@@ -2106,7 +2116,7 @@ class BotTests(unittest.TestCase):
             "from": {"id": admin}, "chat": {"id": admin, "type": "private"}, "text": "/start invite",
         }}
         refresh = {"update_id": 3, "message": {**start["message"], "text": REFRESH_BUTTON}}
-        results = iter([True, True, [start, refresh], True, True, []])
+        results = iter([True, True, [start, refresh], True, []])
 
         def stop_after_second_poll(method, payload=None):
             if method == "getUpdates" and payload["offset"] == 4:
@@ -2121,9 +2131,8 @@ class BotTests(unittest.TestCase):
         self.assertIn("getUpdates succeeded", " ".join(logs.output))
         self.assertIn("Meeting reminder job failed", " ".join(logs.output))
         self.assertEqual([entry.args[0] for entry in call.call_args_list],
-                         ["getMe", "deleteWebhook", "getUpdates", "sendMessage", "sendMessage", "getUpdates"])
+                         ["getMe", "deleteWebhook", "getUpdates", "sendMessage", "getUpdates"])
         self.assertIn("گزینه موردنظر", call.call_args_list[3].args[1]["text"])
-        self.assertIn("منوی شما به‌روز شد", call.call_args_list[4].args[1]["text"])
 
     def test_delivery_retry_after_and_failure(self):
         self.message("/start", user=self.config.admin_id)

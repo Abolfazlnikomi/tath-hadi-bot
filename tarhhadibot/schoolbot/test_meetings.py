@@ -250,16 +250,19 @@ class MeetingTests(unittest.TestCase):
             self.assertEqual(invite.student_id, self.student_ids[0])
             self.assertIsNone(invite.response)
 
-    def test_refresh_respects_role_and_feature_flags(self):
+    def test_menu_respects_role_and_feature_flags(self):
         def buttons(user):
             markup = self.last(user)["reply_markup"]
             return {button["text"] for row in markup["keyboard"] for button in row}
 
         admin = self.runner.config.admin_id
-        self.send(admin, callback=f"mt:choose:{self.room_id}")
-        self.send(admin, REFRESH_BUTTON)
+        self.send(admin, "/start")
         self.assertIn("📅 جلسات", buttons(admin))
         self.assertIn(ADMIN_SETTINGS_BUTTON, buttons(admin))
+        self.send(admin, callback=f"mt:choose:{self.room_id}")
+        previous = self.last(admin)
+        self.send(admin, REFRESH_BUTTON)
+        self.assertEqual(self.last(admin), previous)
         with self.runner.sessions.begin() as session:
             self.assertEqual(session.get(Conversation, admin).data["mode"], "meeting_topic")
             session.add(Setting(key="feature:meetings", value="0"))
@@ -268,29 +271,31 @@ class MeetingTests(unittest.TestCase):
             self.send(user, ADMIN_SETTINGS_BUTTON)
             rows = self.last(user)["reply_markup"]["inline_keyboard"]
             self.assertEqual(any(button["callback_data"] == "settings:admins" for row in rows for button in row), allowed)
-        self.send(101, "/refresh")
-        self.assertIn(REFRESH_BUTTON, buttons(101))
+        self.send(101, "/start")
+        self.assertNotIn(REFRESH_BUTTON, buttons(101))
         self.assertNotIn("📅 جلسات من", buttons(101))
         self.assertNotIn("👥 مدیریت ادمین‌ها", buttons(101))
-        self.send(103, REFRESH_BUTTON)
-        self.assertEqual(self.last(103)["reply_markup"], {"remove_keyboard": True})
 
     def test_my_meetings_toggle_is_separate_from_admin_meetings(self):
         admin = self.runner.config.admin_id
         self.send(admin, callback="feature:my_meetings:0")
         self.assertIn("📅 جلسات", {button["text"] for row in self.last(admin)["reply_markup"]["keyboard"] for button in row})
+        self.send(101, "/start")
         self.assertNotIn("📅 جلسات من", {button["text"] for row in self.last(101)["reply_markup"]["keyboard"] for button in row})
         for callback in ("my:page:0", "pf:list:0"):
             self.send(101, callback=callback)
             self.assertIn("غیرفعال", self.last(101)["text"])
         self.send(admin, callback="feature:my_meetings:1")
+        self.send(101, "/start")
         self.assertIn("📅 جلسات من", {button["text"] for row in self.last(101)["reply_markup"]["keyboard"] for button in row})
 
-    def test_refresh_accepts_existing_keyboard_labels(self):
+    def test_old_refresh_labels_do_not_send_notifications(self):
+        self.send(101, "/start")
+        previous = self.last(101)
         for label in ("🔄 به‌روزرسانی", "بروزرسانی بات", "به روز رساني بات", "/refresh"):
             with self.subTest(label=label):
                 self.send(101, label)
-                self.assertIn("منوی شما به‌روز شد", self.last(101)["text"])
+                self.assertEqual(self.last(101), previous)
 
     def test_initialize_upgrades_legacy_classrooms(self):
         engine = create_engine("sqlite://")
