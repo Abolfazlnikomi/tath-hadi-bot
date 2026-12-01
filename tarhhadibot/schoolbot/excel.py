@@ -1,5 +1,7 @@
 from datetime import datetime, timezone
+from hashlib import sha256
 from io import BytesIO
+import json
 from re import compile as compile_pattern, fullmatch
 from zipfile import ZipFile
 
@@ -21,7 +23,7 @@ HEADERS = {
     "discounts": ["کد ملی", "نام و نام خانوادگی", "کد تخفیف", "توضیحات/عنوان دوره"],
     "discount_report": ["کد ملی", "نام و نام خانوادگی", "محدوده", "کد تخفیف", "توضیحات/عنوان دوره",
                         "وضعیت ارسال", "اولین ارسال (شمسی، تهران)"],
-    "coin_awards": ["کد ملی", "نام و نام خانوادگی", "تعداد سکه", "توضیح"],
+    "coin_awards": ["کد ملی", "نام و نام خانوادگی"],
     "meeting_invites": ["کد ملی"],
     "observations": ["کلاس", "کد ملی", "نام و نام خانوادگی", "تاریخ شمسی", "توضیح"],
     "weekly_absences": ["کلاس", "کد ملی", "نام و نام خانوادگی", "تاریخ شمسی", "علت ثبت‌شده"],
@@ -84,13 +86,23 @@ def today():
     return current, jdatetime.date.fromgregorian(date=current).strftime("%Y/%m/%d")
 
 
-def workbook(kind, rows=(), classroom_id=None, session_date=None):
+def coin_headers(categories):
+    return [*HEADERS["coin_awards"], *(f"{title} (+{amount} سکه)" for _, title, amount in categories), "توضیح"]
+
+
+def coin_category_signature(categories):
+    return sha256(json.dumps(categories).encode()).hexdigest()
+
+
+def workbook(kind, rows=(), classroom_id=None, session_date=None, *, coin_categories=()):
     book = Workbook()
     sheet = book.active
     sheet.title = "داده‌ها"
     sheet.sheet_view.rightToLeft = True
-    sheet.append(HEADERS[kind])
+    headers = coin_headers(coin_categories) if kind == "coin_awards" else HEADERS[kind]
+    sheet.append(headers)
     for cell in sheet[1]:
+        cell.data_type = "s"
         cell.font = Font(bold=True, color="FFFFFF")
         cell.fill = PatternFill("solid", fgColor="245B78")
     for index, row in enumerate(rows, 2):
@@ -102,7 +114,7 @@ def workbook(kind, rows=(), classroom_id=None, session_date=None):
         for cell in row:
             cell.data_type = "s"
             cell.number_format = "@"
-    for index in range(1, len(HEADERS[kind]) + 1):
+    for index in range(1, len(headers) + 1):
         sheet.column_dimensions[get_column_letter(index)].width = 30
     sheet.freeze_panes = "A2"
     sheet.auto_filter.ref = sheet.dimensions
@@ -116,13 +128,15 @@ def workbook(kind, rows=(), classroom_id=None, session_date=None):
     metadata.append(["kind", kind])
     metadata.append(["classroom_id", str(classroom_id or "")])
     metadata.append(["session_date", session_date or ""])
+    if kind == "coin_awards":
+        metadata.append(["coin_categories", coin_category_signature(coin_categories)])
     metadata.sheet_state = "hidden"
     output = BytesIO()
     book.save(output)
     return output.getvalue()
 
 
-def parse(content, kind, classroom_id, max_rows=10000):
+def parse(content, kind, classroom_id, max_rows=10000, *, coin_categories=()):
     try:
         with ZipFile(BytesIO(content)) as archive:
             if sum(item.file_size for item in archive.infolist()) > 40 * 1024 * 1024:
@@ -148,8 +162,13 @@ def parse(content, kind, classroom_id, max_rows=10000):
             if parsed > today()[0]:
                 raise ExcelError("ثبت حضور و غیاب برای آینده مجاز نیست.")
         sheet = book["داده‌ها"]
-        if kind == "coin_awards" and (sheet.max_column or 0) > 32:
-            raise ExcelError("ابعاد شیت امتیاز معتبر نیست؛ از فایل نمونهٔ همین کلاس استفاده کنید.")
+        expected = HEADERS[kind]
+        if kind == "coin_awards":
+            if not coin_categories or metadata.get("coin_categories") != coin_category_signature(coin_categories):
+                raise ExcelError("بخش‌های امتیاز تغییر کرده‌اند یا قالب قدیمی است؛ نمونهٔ تازهٔ همین کلاس را بگیرید.")
+            expected = coin_headers(coin_categories)
+            if (sheet.max_column or 0) > len(expected):
+                raise ExcelError("ستون اضافه در قالب امتیاز مجاز نیست.")
         if kind == "discounts" and ((sheet.max_column or 0) > 32 or (sheet.max_row or 0) > 1_048_576):
             raise ExcelError("ابعاد شیت تخفیف معتبر نیست؛ از فایل خروجی ربات استفاده کنید.")
         iterator = sheet.iter_rows()
@@ -162,7 +181,7 @@ def parse(content, kind, classroom_id, max_rows=10000):
             while headers and not headers[-1]:
                 headers.pop()
             phone_columns = student_phone_columns(headers)
-        elif headers != HEADERS[kind] and not (kind == "attendance" and headers == HEADERS[kind][:3]):
+        elif headers != expected and not (kind == "attendance" and headers == HEADERS[kind][:3]):
             raise ExcelError("عنوان ستون‌ها را تغییر ندهید.")
         records, seen = [], set()
         for index, cells in enumerate(iterator, 2):
@@ -192,18 +211,24 @@ def parse(content, kind, classroom_id, max_rows=10000):
                               "code": raw_code, "description": description, "row_number": index}
                     key = (code, raw_code)
                 elif kind == "coin_awards":
-                    code, _, amount, _ = values[:4]
-                    reason = discount_text(cells[3].value)
-                    if any(values[4:]):
-                        raise ExcelError("داده‌ای در ستون بدون عنوان وجود دارد.")
-                    if not amount and not reason:
+                    if len(cells) != len(expected):
+                        raise ExcelError("تعداد ستون‌ها با قالب امتیاز یکسان نیست.")
+                    reason = discount_text(cells[len(expected) - 1].value)
+                    awards = []
+                    for (category_id, title, amount), count in zip(coin_categories, values[2:-1]):
+                        if count in ("", "0"):
+                            continue
+                        if not fullmatch(r"[0-9]{1,6}", count) or not 1 <= int(count) <= MAX_COINS_PER_AWARD // amount:
+                            raise ExcelError(f"«{title}»: تعداد باید عدد صحیح مثبت باشد و مجموع از {MAX_COINS_PER_AWARD:,} سکه بیشتر نشود.")
+                        awards.append({"category_id": category_id, "amount": amount * int(count)})
+                    if not awards and not reason:
                         continue
-                    if not fullmatch(r"[0-9]{1,6}", amount) or not 1 <= int(amount) <= MAX_COINS_PER_AWARD:
-                        raise ExcelError(f"تعداد سکه باید عدد صحیح بین ۱ و {MAX_COINS_PER_AWARD:,} باشد.")
+                    if not awards:
+                        raise ExcelError("برای ثبت توضیح، دست‌کم یک بخش امتیاز را پر کنید.")
                     if len(reason) > 600 or INVALID_XLSX_TEXT.search(reason):
                         raise ExcelError("توضیح باید حداکثر ۶۰۰ کاراکتر و بدون کاراکتر کنترلی نامعتبر باشد.")
-                    key = national_id(code)
-                    record = {"national_id": key, "amount": int(amount), "reason": reason or None,
+                    key = national_id(values[0])
+                    record = {"national_id": key, "awards": awards, "reason": reason or None,
                               "row_number": index}
                 elif kind == "students":
                     name, code = values[:2]

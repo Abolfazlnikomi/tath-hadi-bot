@@ -1026,13 +1026,13 @@ class BotTests(unittest.TestCase):
             pass
         self.assertIn(("sendMessage", notice), self.api.calls)
 
-    def test_coin_admin_menu_separates_positive_and_negative_value_editing(self):
+    def test_coin_admin_menu_edits_positive_and_negative_categories(self):
         owner = self.config.admin_id
         self.callback("coins:menu")
         rows = self.last_payload_for(owner)["reply_markup"]["inline_keyboard"]
         self.assertEqual([[button["text"] for button in row] for row in rows[:4]], [
             ["ایجاد بخش امتیاز مثبت"], ["ایجاد بخش امتیاز منفی"],
-            ["ویرایش ارزش بخش‌های مثبت"], ["ویرایش ارزش بخش‌های منفی"],
+            ["ویرایش بخش‌های مثبت"], ["ویرایش بخش‌های منفی"],
         ])
         positive_id = self.coin_category()
         self.callback("coins:newnegative")
@@ -1040,16 +1040,20 @@ class BotTests(unittest.TestCase):
         self.message("۵", user=owner)
         with self.sessions() as session:
             negative_id = session.scalar(select(CoinCategory.id).where(CoinCategory.negative.is_(True)))
-        for action, entry, category_id, amount in (
-            ("managepositive", "+15 | فعالیت کلاسی", positive_id, 20),
-            ("managenegative", "−5 | تأخیر", negative_id, 7),
+        for action, entry, category_id, amount, title in (
+            ("managepositive", "+15 | فعالیت کلاسی", positive_id, 20, "تمرین کلاسی"),
+            ("managenegative", "−5 | تأخیر", negative_id, 7, "دیر رسیدن"),
         ):
             self.callback(f"coins:{action}:0")
             self.assertEqual(self.button_texts(self.last_payload_for(owner)), [entry, "بازگشت"])
             self.callback(f"coins:edit:{category_id}")
+            self.assertIn("ویرایش نام", self.button_texts(self.last_payload_for(owner)))
             self.message(str(amount), user=owner)
+            self.callback(f"coins:rename:{category_id}")
+            self.message(title, user=owner)
             with self.sessions() as session:
-                self.assertEqual(session.get(CoinCategory, category_id).amount, amount)
+                category = session.get(CoinCategory, category_id)
+                self.assertEqual((category.amount, category.title), (amount, title))
 
     def test_personal_coin_revoke_affects_only_selected_award_and_keeps_history(self):
         self.login_student()
@@ -1123,7 +1127,9 @@ class BotTests(unittest.TestCase):
     def test_coin_batch_template_preview_and_confirm(self):
         owner = self.config.admin_id
         self.login_student()
+        category_id = self.coin_category()
         with self.sessions.begin() as session:
+            session.add_all([CoinCategory(title="تمرین", amount=5), CoinCategory(title="تأخیر", amount=9, negative=True)])
             other = Student(national_id="0012345679", full_name="دوم", phone="09123456789")
             session.add(other)
             session.flush()
@@ -1139,15 +1145,18 @@ class BotTests(unittest.TestCase):
         sheet = book["داده‌ها"]
         self.assertEqual({sheet["A2"].value, sheet["A3"].value}, {"0012345678", "0012345679"})
         student_row = 2 if sheet["A2"].value == "0012345678" else 3
-        sheet[f"C{student_row}"] = "۲۵"
-        sheet[f"D{student_row}"] = "تمرین"
+        self.assertEqual([cell.value for cell in sheet[1]][2:],
+                         ["فعالیت کلاسی (+15 سکه)", "تمرین (+5 سکه)", "توضیح"])
+        sheet[f"C{student_row}"] = "۲"
+        sheet[f"D{student_row}"] = 1
+        sheet[f"E{student_row}"] = "پاسخ درست"
         with BytesIO() as stream:
             book.save(stream)
             self.api.content = stream.getvalue()
         book.close()
         self.callback(f"coins:batchupload:{self.class_id}")
         self.message(user=owner, document={"file_id": "batch"})
-        self.assertIn("مجموع سکهٔ افزوده: 25", self.latest_text())
+        self.assertIn("مجموع سکهٔ افزوده: 35", self.latest_text())
         with self.sessions() as session:
             self.assertIsNone(session.scalar(select(CoinAward)))
         confirm = f"coins:batchconfirm:{self.current_nonce()}"
@@ -1155,14 +1164,22 @@ class BotTests(unittest.TestCase):
         self.callback(confirm)
         self.callback(confirm)
         with self.sessions() as session:
-            award = session.scalars(select(CoinAward)).one()
-            self.assertEqual((award.student_id, award.classroom_id, award.amount, award.reason),
-                             (self.student_id, self.class_id, 25, "تمرین"))
-            notice = session.scalars(select(Outbox).where(Outbox.dedupe_key.startswith("coins:"))).one()
-            self.assertEqual(notice.payload["chat_id"], 25)
+            awards = session.scalars(select(CoinAward).order_by(CoinAward.id)).all()
+            self.assertEqual([(award.category_title, award.amount) for award in awards],
+                             [("فعالیت کلاسی", 30), ("تمرین", 5)])
+            self.assertEqual(awards[0].category_id, category_id)
+            for award in awards:
+                self.assertEqual((award.student_id, award.classroom_id, award.reason, award.negative),
+                                 (self.student_id, self.class_id, "پاسخ درست", False))
+            notices = session.scalars(select(Outbox).where(Outbox.dedupe_key.startswith("coins:"))).all()
+            self.assertEqual(len(notices), 2)
+            for notice in notices:
+                self.assertEqual(notice.payload["chat_id"], 25)
+                self.assertNotIn("اکسل", notice.payload["text"])
 
     def test_coin_batch_rejects_wrong_scope_invalid_rows_and_stale_membership(self):
         owner = self.config.admin_id
+        categories = [(self.coin_category(), "فعالیت کلاسی", 15)]
         self.callback(f"coins:batchupload:{self.class_id}")
         for classroom_id, rows in (
             (self.class_id + 1, [("0012345678", "", 10, "")]),
@@ -1170,16 +1187,32 @@ class BotTests(unittest.TestCase):
             (self.class_id, [("0012345678", "", 10, ""), ("0012345678", "", 20, "")]),
             (self.class_id, [("0012345699", "", 10, "")]),
         ):
-            self.api.content = excel.workbook("coin_awards", rows, classroom_id)
+            self.api.content = excel.workbook("coin_awards", rows, classroom_id, coin_categories=categories)
             self.message(user=owner, document={"file_id": "batch"})
             self.assertIn("امتیازها ثبت نشد", self.latest_text())
-        self.api.content = excel.workbook("coin_awards", [("0012345678", "", 10, "")], self.class_id)
+        self.api.content = excel.workbook("coin_awards", [("0012345678", "", 1, "")], self.class_id,
+                                         coin_categories=categories)
         self.message(user=owner, document={"file_id": "batch"})
         confirm = f"coins:batchconfirm:{self.current_nonce()}"
         with self.sessions.begin() as session:
             session.delete(session.get(Enrollment, (self.class_id, self.student_id)))
         self.callback(confirm)
         self.assertIn("هیچ امتیازی ثبت نشد", self.latest_text())
+        with self.sessions() as session:
+            self.assertIsNone(session.scalar(select(CoinAward)))
+
+    def test_coin_batch_rejects_category_changed_after_preview(self):
+        owner = self.config.admin_id
+        category_id = self.coin_category()
+        self.api.content = excel.workbook("coin_awards", [("0012345678", "", 1, "")], self.class_id,
+                                         coin_categories=[(category_id, "فعالیت کلاسی", 15)])
+        self.callback(f"coins:batchupload:{self.class_id}")
+        self.message(user=owner, document={"file_id": "batch"})
+        confirm = f"coins:batchconfirm:{self.current_nonce()}"
+        with self.sessions.begin() as session:
+            session.get(CoinCategory, category_id).amount = 20
+        self.callback(confirm)
+        self.assertIn("بخش‌های مثبت تغییر کرده‌اند", self.latest_text())
         with self.sessions() as session:
             self.assertIsNone(session.scalar(select(CoinAward)))
 

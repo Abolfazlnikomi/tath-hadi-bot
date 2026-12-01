@@ -10,7 +10,7 @@ from sqlalchemy.orm import sessionmaker
 from .api import BaleAPI, BaleError
 from .backups import BACKUP_METHOD, BackupError, backup_document, schedule_backup_reminders, valid_backup_delivery
 from .bot import Bot
-from .coins import valid_coin_delivery
+from .coins import coin_delivery_payload, valid_coin_delivery
 from .config import Config
 from .consultation_models import migrate_consultation_bookings
 from .consultations import valid_consultation_delivery, valid_consultation_notice
@@ -217,6 +217,8 @@ class Runner:
                     self.api.call("sendDocument", backup_document(session, self.config, message.payload["chat_id"]))
                 else:
                     payload = message.payload
+                    if key.startswith("coins:"):
+                        payload = coin_delivery_payload(payload)
                     if discount_records:
                         payload = dict(payload)
                         payload.pop("_discount_records")
