@@ -31,6 +31,7 @@ PERSONAL_EDIT = "ویرایش امتیاز شخصی دانش آموز"
 COIN_MEDIA_METHODS = {
     "photo": "sendPhoto", "sticker": "sendSticker", "animation": "sendAnimation", "document": "sendDocument",
 }
+COIN_GIF_KINDS = ("animation", "document")
 SIGNED_AMOUNT = case((CoinAward.negative.is_(True), -CoinAward.amount), else_=CoinAward.amount)
 NET_AMOUNT = case((CoinAward.revoked.is_(True), 0), else_=SIGNED_AMOUNT)
 
@@ -125,7 +126,7 @@ def _coin_notice_payload(classroom, student, award):
 
 
 def _incoming_coin_media(message):
-    for kind in ("photo", "sticker", "document", "animation"):
+    for kind in ("photo", "sticker", *COIN_GIF_KINDS):
         item = message.get(kind)
         if kind == "photo" and isinstance(item, list) and item:
             item = item[-1]
@@ -140,6 +141,23 @@ def _incoming_coin_media(message):
         if isinstance(file_id, str) and 1 <= len(file_id) <= 512:
             return kind, file_id
     return None
+
+
+def _coin_gif_source(chat_id, message_id):
+    if type(chat_id) is int and 0 < chat_id < 2 ** 63 and type(message_id) is int and 0 < message_id < 2 ** 63:
+        return {"from_chat_id": chat_id, "message_id": message_id}
+    return None
+
+
+def deliver_coin_gif(api, method, payload):
+    direct_payload = dict(payload)
+    source = direct_payload.pop("_coin_gif_source")
+    try:
+        api.call(method, direct_payload)
+    except BaleError as error:
+        if error.code not in (400, 404, 405, 501):
+            raise
+        api.call("copyMessage", {"chat_id": direct_payload["chat_id"], **source})
 
 
 def coin_delivery_payload(session, message):
@@ -185,11 +203,16 @@ class CoinsMixin:
                 stored_media = json.loads(media.value)
             except ValueError:
                 stored_media = None
-            if isinstance(stored_media, list) and len(stored_media) == 2:
-                kind, file_id = stored_media
+            if isinstance(stored_media, list) and len(stored_media) in (2, 3):
+                kind, file_id = stored_media[:2]
                 if (isinstance(kind, str) and kind in COIN_MEDIA_METHODS
                         and isinstance(file_id, str) and 1 <= len(file_id) <= 512):
-                    self.queue(session, COIN_MEDIA_METHODS[kind], {"chat_id": chat_id, kind: file_id})
+                    payload = {"chat_id": chat_id, kind: file_id}
+                    if kind in COIN_GIF_KINDS and len(stored_media) == 3 and isinstance(stored_media[2], dict):
+                        source = _coin_gif_source(stored_media[2].get("from_chat_id"), stored_media[2].get("message_id"))
+                        if source:
+                            payload["_coin_gif_source"] = source
+                    self.queue(session, COIN_MEDIA_METHODS[kind], payload)
         lines = ["🪙 کیف سکه‌های هادی", f"\n💰 موجودی: {total:,} سکه"]
         if recent:
             lines.append("\n📋 آخرین امتیازهای شما:")
@@ -233,11 +256,14 @@ class CoinsMixin:
                     session.delete(stored)
                 notice = "✅ رسانهٔ سکه حذف شد."
             else:
-                media = _incoming_coin_media(message or {})
+                incoming = message or {}
+                media = _incoming_coin_media(incoming)
                 if media is None:
                     self.say(session, chat_id, "عکس، استیکر یا گیف بفرستید. گیف را می‌توانید به‌صورت فایل .gif هم بفرستید؛ برای حذف رسانه «-» را بفرستید.")
                     return
-                save_setting(session, "coin_media", json.dumps(media))
+                source = (_coin_gif_source(chat_id, incoming.get("message_id"))
+                          if media[0] in COIN_GIF_KINDS and not incoming.get("caption") else None)
+                save_setting(session, "coin_media", json.dumps([*media, source] if source else media))
                 label = {"photo": "عکس", "sticker": "استیکر"}.get(media[0], "گیف")
                 notice = f"✅ {label} سکه ذخیره شد."
             self.coins_menu(session, chat_id, state, notice=notice)
@@ -348,7 +374,7 @@ class CoinsMixin:
             return
         if action == "media" and not args:
             self.set_state(state, mode="coins_media")
-            self.say(session, chat_id, "عکس، استیکر یا گیف دلخواه را بفرستید. فایل .gif هم پذیرفته می‌شود؛ برای حذف رسانه «-» را بفرستید.")
+            self.say(session, chat_id, "عکس، استیکر یا گیف بدون کپشن بفرستید. فایل .gif هم پذیرفته می‌شود؛ برای حذف رسانه «-» را بفرستید.")
             return
         if action in ("new", "newnegative") and not args:
             negative = action == "newnegative"

@@ -10,7 +10,7 @@ from sqlalchemy.orm import sessionmaker
 from .api import BaleAPI, BaleError
 from .backups import BACKUP_METHOD, BackupError, backup_document, schedule_backup_reminders, valid_backup_delivery
 from .bot import Bot
-from .coins import coin_delivery_payload
+from .coins import coin_delivery_payload, deliver_coin_gif
 from .config import Config
 from .consultation_models import migrate_consultation_bookings
 from .consultations import valid_consultation_delivery, valid_consultation_notice
@@ -221,7 +221,10 @@ class Runner:
                     if discount_records:
                         payload = dict(payload)
                         payload.pop("_discount_records")
-                    self.api.call(message.method, payload)
+                    if "_coin_gif_source" in payload:
+                        deliver_coin_gif(self.api, message.method, payload)
+                    else:
+                        self.api.call(message.method, payload)
             except BackupError as error:
                 self.bot.say(session, message.payload["chat_id"], str(error))
                 message.status = "failed"

@@ -1340,6 +1340,53 @@ class BotTests(unittest.TestCase):
         self.message(COINS_STUDENT_BUTTON)
         self.assertIn("موجودی: 0 سکه", self.latest_text())
 
+    def test_coin_wallet_copies_original_gif_when_bale_rejects_file_id(self):
+        self.login_student()
+        owner = self.config.admin_id
+        for kind, method, media in (
+            ("animation", "sendAnimation", {"file_id": "gif"}),
+            ("document", "sendDocument", {"file_id": "gif", "file_name": "coin.gif"}),
+        ):
+            with self.subTest(kind=kind):
+                self.callback("coins:media")
+                original = self.message(None, user=owner, **{kind: media})["message"]
+                self.message(COINS_STUDENT_BUTTON)
+                self.api.calls.clear()
+                call = self.api.call
+
+                def reject_file_id(api_method, payload=None):
+                    if api_method == method:
+                        raise BaleError(400)
+                    return call(api_method, payload)
+
+                with patch.object(self.api, "call", side_effect=reject_file_id):
+                    while self.runner.deliver_one():
+                        pass
+
+                wallet_calls = [(name, payload) for name, payload in self.api.calls if payload.get("chat_id") == 25]
+                self.assertEqual(wallet_calls[-2], ("copyMessage", {
+                    "chat_id": 25, "from_chat_id": owner, "message_id": original["message_id"],
+                }))
+                self.assertIn("موجودی: 0 سکه", wallet_calls[-1][1]["text"])
+
+    def test_coin_wallet_does_not_copy_gif_with_admin_caption(self):
+        self.login_student()
+        self.callback("coins:media")
+        self.message(None, user=self.config.admin_id, animation={"file_id": "gif"}, caption="یادداشت مدیر")
+        self.message(COINS_STUDENT_BUTTON)
+        call = self.api.call
+
+        def reject_animation(method, payload=None):
+            if method == "sendAnimation":
+                raise BaleError(404)
+            return call(method, payload)
+
+        with patch.object(self.api, "call", side_effect=reject_animation):
+            while self.runner.deliver_one():
+                pass
+        self.assertNotIn("copyMessage", [method for method, _ in self.api.calls])
+        self.assertIn("موجودی: 0 سکه", self.api.calls[-1][1]["text"])
+
     def test_queued_coin_notice_uses_edited_amount_and_reason(self):
         self.login_student()
         self.callback(self.coin_preview(self.coin_category()))
