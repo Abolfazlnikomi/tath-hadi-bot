@@ -17,6 +17,9 @@ class Config:
     max_file_bytes: int = 5 * 1024 * 1024
     max_excel_rows: int = 10000
     contact_text: str = "برای دریافت اطلاعات با مدیریت تماس بگیرید."
+    backup_required: bool = True
+    backup_age_recipient: str = ""
+    backup_max_file_bytes: int = 5 * 1024 * 1024
 
     @classmethod
     def from_env(cls):
@@ -44,7 +47,8 @@ class Config:
             raise ValueError("SEND_INTERVAL باید حداقل 0.05 باشد.")
         max_file_bytes = int(os.getenv("MAX_FILE_BYTES", str(5 * 1024 * 1024)))
         max_excel_rows = int(os.getenv("MAX_EXCEL_ROWS", "10000"))
-        if max_file_bytes <= 0 or max_excel_rows <= 0:
+        backup_max_file_bytes = int(os.getenv("BACKUP_MAX_FILE_BYTES", str(max_file_bytes)))
+        if max_file_bytes <= 0 or max_excel_rows <= 0 or backup_max_file_bytes <= 0:
             raise ValueError("محدودیت حجم فایل و تعداد ردیف باید مثبت باشد.")
         return cls(
             token=token,
@@ -54,4 +58,6 @@ class Config:
             max_file_bytes=max_file_bytes,
             max_excel_rows=max_excel_rows,
             contact_text=os.getenv("CONTACT_TEXT", cls.contact_text),
+            backup_age_recipient=os.getenv("BACKUP_AGE_RECIPIENT", "").strip(),
+            backup_max_file_bytes=backup_max_file_bytes,
         )

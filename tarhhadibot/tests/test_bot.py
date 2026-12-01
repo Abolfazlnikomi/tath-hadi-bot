@@ -31,6 +31,7 @@ from schoolbot.models import (
 )
 from schoolbot.runtime import Runner
 from schoolbot.service import apply_import
+from schoolbot.surveys import SURVEY_BUTTON
 
 
 class FakeAPI:
@@ -64,7 +65,7 @@ class BotTests(unittest.TestCase):
         self.engine = create_engine(os.getenv("TEST_DATABASE_URL", "sqlite+pysqlite:///:memory:"))
         Base.metadata.drop_all(self.engine)
         self.api = FakeAPI()
-        self.config = Config("test-token", "unused")
+        self.config = Config("test-token", "unused", backup_required=False)
         self.runner = Runner(self.config, self.api, self.engine)
         self.runner.initialize()
         self.sessions = self.runner.sessions
@@ -1418,7 +1419,7 @@ class BotTests(unittest.TestCase):
         self.assertIn(COINS_STUDENT_BUTTON, self.button_texts(self.last_payload_for(25)))
         self.callback("feature:coins:0")
         remaining = [MY_CLASSES_BUTTON, "📝 ثبت عدم حضور", HOMEWORK_BUTTON, CONSULTATION_BUTTON,
-                     "📅 جلسات من", REFRESH_BUTTON]
+                     SURVEY_BUTTON, "📅 جلسات من", REFRESH_BUTTON]
         self.assertEqual(self.button_texts(self.last_payload_for(25)), remaining)
         self.message("🎁 تخفیف‌های من")
         self.assertIn("غیرفعال", self.latest_text())

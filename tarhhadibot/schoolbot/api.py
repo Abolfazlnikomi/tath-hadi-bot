@@ -61,7 +61,7 @@ class BaleAPI:
                           for key, value in payload.items()},
                     files={"document": (
                         file_data["name"], base64.b64decode(file_data["content"]),
-                        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                        file_data.get("content_type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
                     )},
                 )
             else:

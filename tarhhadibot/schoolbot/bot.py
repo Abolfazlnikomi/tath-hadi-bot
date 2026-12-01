@@ -7,6 +7,7 @@ from sqlalchemy import func, select, update
 
 from . import excel
 from .api import BaleError
+from .backups import BACKUP_BUTTON, BackupMixin
 from .coins import CoinsMixin
 from .consultations import ConsultationsMixin
 from .education import EducationMixin
@@ -26,6 +27,7 @@ from .models import (
     Student, utcnow,
 )
 from .parent_meetings import MENTOR_MEETING_BUTTON, PARENT_BUTTON, ParentMeetingsMixin
+from .planning import PLAN_BUTTON, PlanningMixin
 from .preferences import is_admin, records_button, records_title, save_setting
 from .reminders import SmartRemindersMixin
 from .service import (
@@ -33,6 +35,7 @@ from .service import (
     get_pending_absences, members, previously_removed, purge_student, register_absence,
     revoke_student_access, validate_import,
 )
+from .surveys import SURVEY_ADMIN_BUTTON, SURVEY_BUTTON, SurveyMixin
 
 REFRESH_BUTTON = "🔄 به‌روزرسانی بات"
 STUDENT_LOGIN_PHONES = {"student_login_father": "پدر", "student_login_mother": "مادر"}
@@ -61,6 +64,7 @@ STUDENT_MENU = [
     [MY_CLASSES_BUTTON, ATTENDANCE_BUTTON],
     ["📝 ثبت عدم حضور", COINS_STUDENT_BUTTON],
     [HOMEWORK_BUTTON, CONSULTATION_BUTTON],
+    [SURVEY_BUTTON],
     ["📅 جلسات من", "🎁 تخفیف‌های من"],
     [CONTACT_BUTTON, REFRESH_BUTTON],
 ]
@@ -71,6 +75,8 @@ ADMIN_MENU = [
     ["📢 پیام همگانی", "📋 گزارش درخواست‌های عدم حضور"],
     [REMINDER_BUTTON, "📊 وضعیت ارسال‌ها"],
     [DISCOUNTS_ADMIN_BUTTON, COINS_ADMIN_BUTTON],
+    [PLAN_BUTTON, SURVEY_ADMIN_BUTTON],
+    [BACKUP_BUTTON],
     [ADMIN_SETTINGS_BUTTON, "☎️ راه‌های ارتباطی"],
     [REFRESH_BUTTON, "لغو"],
 ]
@@ -86,7 +92,7 @@ def reply(admin=False):
 
 
 class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, ParentMeetingsMixin, SmartRemindersMixin,
-          ConsultationsMixin):
+          ConsultationsMixin, PlanningMixin, SurveyMixin, BackupMixin):
     def __init__(self, config, api):
         self.config = config
         self.api = api
@@ -246,6 +252,10 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
                 setting.value = str(chat_id)
             else:
                 session.add(Setting(key="admin_chat_id", value=str(chat_id)))
+        if admin:
+            chat_setting = session.get(Setting, f"admin_chat:{user_id}")
+            if chat_setting is None or chat_setting.value != str(chat_id):
+                save_setting(session, f"admin_chat:{user_id}", str(chat_id))
         state = self.state(session, user_id)
         if state.data and (utcnow() - state.updated_at.replace(tzinfo=utcnow().tzinfo)) > timedelta(hours=2):
             self.set_state(state)
@@ -263,6 +273,11 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
             data = callback.get("data")
             if not isinstance(data, str) or not data:
                 return
+            if admin and self.backup_gate(session, chat_id, user_id, state, callback=data):
+                return
+            if data.startswith("bk:"):
+                self.say(session, chat_id, "پشتیبان‌گیری فقط برای ادمین مجاز است.")
+                return
             if attendance_staff and not data.startswith("ed:"):
                 self.say(session, chat_id, "این حساب فقط به پنل حضور و غیاب دسترسی دارد.")
                 return
@@ -271,6 +286,12 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
                 return
             if state.data.get("mode") == "rsvp_reason" and not data.startswith(("mr:", "pf:r:", "mf:r:")):
                 self.say(session, chat_id, "ابتدا علت عدم حضور را بنویسید.")
+                return
+            if data.startswith("gp:"):
+                self.plan_callback(session, chat_id, user_id, state, admin, data)
+                return
+            if data.startswith(("sa:", "sv:")):
+                self.survey_callback(session, chat_id, user_id, state, admin, data)
                 return
             if data.startswith("ed:"):
                 self.education_callback(session, chat_id, user_id, state, admin, data)
@@ -323,6 +344,8 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
             return
         text = raw_text.strip() if isinstance(raw_text, str) else ""
         text = STUDENT_ALIASES.get(text, text)
+        if admin and self.backup_gate(session, chat_id, user_id, state, text=text):
+            return
         if text.split(maxsplit=1)[:1] == ["/start"]:
             text = "/start"
         if text == "/id":
@@ -342,7 +365,9 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
                 self.say(session, chat_id, "این حساب فقط به پنل حضور و غیاب دسترسی دارد.", self.mentor_menu(session, user_id))
             return
         if state.data.get("mode") == "rsvp_reason":
-            reason = "" if is_refresh(text) or text in TEXT_FEATURES or text in (PARENT_BUTTON, MENTOR_MEETING_BUTTON) else text
+            reason = "" if is_refresh(text) or text in TEXT_FEATURES or text in (
+                PARENT_BUTTON, MENTOR_MEETING_BUTTON, PLAN_BUTTON, SURVEY_BUTTON, SURVEY_ADMIN_BUTTON, "/polls", "/gantt",
+            ) else text
             self.meeting_reason(session, chat_id, user_id, state, reason)
             return
         if not admin and state.data.get("mode") in STUDENT_LOGIN_MODES:
@@ -356,6 +381,14 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
             return
         if text in ("/family", "/family_off"):
             self.education_guardian_command(session, chat_id, user_id, text == "/family")
+            return
+        if admin and text in (PLAN_BUTTON, "/gantt"):
+            self.plan_classes(session, chat_id, state, 0)
+            return
+        if text in (SURVEY_BUTTON, "/polls") or (admin and text == SURVEY_ADMIN_BUTTON):
+            self.set_state(state)
+            payload = "sa:list:0" if admin else "sv:list:0"
+            self.survey_callback(session, chat_id, user_id, state, admin, payload)
             return
         if text in (CONSULTATION_BUTTON, "/consultation", "/family_consultations"):
             if admin and text != "/family_consultations":
@@ -440,6 +473,12 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
             return
         if state.data.get("mode", "").startswith("education_"):
             self.education_message(session, chat_id, user_id, state, admin, text)
+            return
+        if admin and state.data.get("mode", "").startswith("plan_"):
+            self.plan_message(session, chat_id, user_id, state, message, text)
+            return
+        if admin and state.data.get("mode", "").startswith("survey_"):
+            self.survey_message(session, chat_id, state, text)
             return
         if state.data.get("mode", "").startswith("consultation_"):
             self.consultation_message(session, chat_id, user_id, state, text)

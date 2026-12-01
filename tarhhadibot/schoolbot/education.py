@@ -16,6 +16,8 @@ from .education_models import FamilyMessage, GuardianAccount, GuardianLink, Ment
 from .education_records import EducationRecordsMixin, RECORD_ROUTES
 from .features import CONSULTATION_BUTTON, enabled
 from .models import Classroom, Outbox, Student
+from .planning import PLAN_BUTTON
+from .surveys import SURVEY_BUTTON
 
 
 PAGE_SIZE = 8
@@ -110,6 +112,7 @@ class EducationMixin(EducationAdminMixin, EducationAttendanceMixin, EducationHom
             rows = [[("📅 جلسات والدین", "pf:list:0")]] if enabled(session, "meetings") else []
             if enabled(session, "consultations"):
                 rows.append([(CONSULTATION_BUTTON, "cf:list:0")])
+            rows.append([(SURVEY_BUTTON, "sv:list:0")])
             self.education_say(session, chat_id, "دریافت پیام خانواده فعال شد.", rows or None)
         else:
             self.say(session, chat_id, "دریافت پیام خانواده متوقف شد.")
@@ -213,6 +216,8 @@ class EducationMixin(EducationAdminMixin, EducationAttendanceMixin, EducationHom
             if enabled(session, "consultations") and class_access(
                     session, self.config.admin_id, user_id, classroom_id, "consultation"):
                 rows.append([(CONSULTATION_BUTTON, f"cs:list:{classroom_id}:0")])
+            if class_access(session, self.config.admin_id, user_id, classroom_id, "plan"):
+                rows.append([(PLAN_BUTTON, f"gp:list:{classroom_id}:0")])
             if admin:
                 rows.extend([[("مدیریت اولیا", f"ed:guardians:{classroom_id}:0")],
                              [("سوابق پیام خانواده", f"ed:familylog:{classroom_id}:0")]])

@@ -8,6 +8,7 @@ from sqlalchemy import create_engine, func, inspect, select, text
 from sqlalchemy.orm import sessionmaker
 
 from .api import BaleAPI, BaleError
+from .backups import BACKUP_METHOD, BackupError, backup_document, schedule_backup_reminders, valid_backup_delivery
 from .bot import Bot
 from .coins import valid_coin_delivery
 from .config import Config
@@ -20,6 +21,7 @@ from .models import Base, Conversation, Inbox, LoginThrottle, Outbox, Setting, u
 from .parent_meetings import parent_delivery_stage, schedule_parent_meetings
 from .preferences import is_admin
 from .reminders import valid_reminder_delivery
+from .surveys import valid_survey_delivery
 
 
 logger = logging.getLogger("schoolbot")
@@ -185,6 +187,10 @@ class Runner:
                     or (key.startswith("meeting:") and not valid_delivery(session, message, utcnow()))
                     or (key.startswith("coins:") and not valid_coin_delivery(session, message))
                     or (key.startswith("sr:") and not valid_reminder_delivery(session, message, utcnow(), self.config.admin_id))
+                    or (key.startswith(("surveyadmin:", "surveynotice:"))
+                        and not valid_survey_delivery(session, message, self.config.admin_id))
+                    or (key.startswith(("backupnotice:", "backupfile:"))
+                        and not valid_backup_delivery(session, self.config, message))
                     or (key.startswith("csreport:") and not valid_consultation_delivery(session, message, self.config.admin_id))
                     or (key.startswith("csnotice:") and not valid_consultation_notice(session, message, self.config.admin_id))
                     or (key.startswith("edweekly:") and not (
@@ -196,7 +202,15 @@ class Runner:
                 message.payload = {}
                 return True
             try:
-                self.api.call(message.method, message.payload)
+                if message.method == BACKUP_METHOD:
+                    self.api.call("sendDocument", backup_document(self.config, message.payload["chat_id"]))
+                else:
+                    self.api.call(message.method, message.payload)
+            except BackupError as error:
+                self.bot.say(session, message.payload["chat_id"], str(error))
+                message.status = "failed"
+                message.last_error = "backup_creation_failed"
+                message.payload = {}
             except BaleError as error:
                 message.attempts += 1
                 message.last_error = str(error.code)
@@ -204,6 +218,10 @@ class Runner:
                 if permanent or (message.attempts >= 10 and error.code != 429):
                     message.status = "failed"
                     logger.warning("Delivery %s failed permanently (%s)", message.id, error.code)
+                    if message.method == BACKUP_METHOD:
+                        self.bot.say(session, message.payload["chat_id"],
+                                     "ارسال بک‌آپ انجام نشد؛ دوباره درخواست بدهید یا فایل را مستقیم از سرور بگیرید.")
+                        message.payload = {}
                 else:
                     delay = error.retry_after or min(300, 2 ** min(message.attempts, 8))
                     message.available_at = utcnow() + timedelta(seconds=delay)
@@ -262,11 +280,19 @@ class Runner:
         ready = False
         next_prune = 0
         next_reminders = 0
+        next_backup_check = 0
         while not self.stopping:
             try:
                 if self.lock_connection is not None:
                     self.lock_connection.execute(text("SELECT 1"))
                     self.lock_connection.commit()
+                if time.monotonic() >= next_backup_check:
+                    next_backup_check = time.monotonic() + 30
+                    try:
+                        with self.sessions.begin() as session:
+                            schedule_backup_reminders(session, self.config)
+                    except Exception as error:
+                        logger.error("Backup reminder job failed (%s)", error_location(error))
                 for _index in range(20):
                     if self.stopping or not self.process_one():
                         break

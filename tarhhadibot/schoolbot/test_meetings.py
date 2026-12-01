@@ -35,7 +35,7 @@ class MeetingTests(unittest.TestCase):
     def setUp(self):
         self.api = FakeAPI()
         self.api.calls = []
-        self.runner = Runner(Config("test-token", "unused"), self.api, create_engine("sqlite://"))
+        self.runner = Runner(Config("test-token", "unused", backup_required=False), self.api, create_engine("sqlite://"))
         self.addCleanup(self.runner.engine.dispose)
         self.runner.initialize()
         with self.runner.sessions.begin() as session:
