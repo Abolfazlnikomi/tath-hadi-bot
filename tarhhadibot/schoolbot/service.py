@@ -151,6 +151,8 @@ def purge_student(session, student):
         data = conversation.data
         if (data.get("student_id") == student_id or data.get("national_id") == student.national_id
                 or student_id in data.get("roster", ())
+                or (data.get("mode") == "coins_batch_confirm" and
+                    any(row["student_id"] == student_id for row in data["rows"]))
                 or (data.get("mode") == "confirm_import" and
                     any(row.get("national_id") == student.national_id for row in data["pending"]["rows"]))):
             conversation.data = {}

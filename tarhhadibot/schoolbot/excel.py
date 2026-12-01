@@ -1,6 +1,6 @@
 from datetime import datetime, timezone
 from io import BytesIO
-from re import compile as compile_pattern
+from re import compile as compile_pattern, fullmatch
 from zipfile import ZipFile
 
 import jdatetime
@@ -8,6 +8,8 @@ from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 from zoneinfo import ZoneInfo
+
+from .models import MAX_COINS_PER_AWARD
 
 
 HEADERS = {
@@ -19,6 +21,7 @@ HEADERS = {
     "discounts": ["کد ملی", "نام و نام خانوادگی", "کد تخفیف", "توضیحات/عنوان دوره"],
     "discount_report": ["کد ملی", "نام و نام خانوادگی", "محدوده", "کد تخفیف", "توضیحات/عنوان دوره",
                         "وضعیت ارسال", "اولین ارسال (شمسی، تهران)"],
+    "coin_awards": ["کد ملی", "نام و نام خانوادگی", "تعداد سکه", "توضیح"],
     "meeting_invites": ["کد ملی"],
     "observations": ["کلاس", "کد ملی", "نام و نام خانوادگی", "تاریخ شمسی", "توضیح"],
     "weekly_absences": ["کلاس", "کد ملی", "نام و نام خانوادگی", "تاریخ شمسی", "علت ثبت‌شده"],
@@ -145,6 +148,8 @@ def parse(content, kind, classroom_id, max_rows=10000):
             if parsed > today()[0]:
                 raise ExcelError("ثبت حضور و غیاب برای آینده مجاز نیست.")
         sheet = book["داده‌ها"]
+        if kind == "coin_awards" and (sheet.max_column or 0) > 32:
+            raise ExcelError("ابعاد شیت امتیاز معتبر نیست؛ از فایل نمونهٔ همین کلاس استفاده کنید.")
         if kind == "discounts" and ((sheet.max_column or 0) > 32 or (sheet.max_row or 0) > 1_048_576):
             raise ExcelError("ابعاد شیت تخفیف معتبر نیست؛ از فایل خروجی ربات استفاده کنید.")
         iterator = sheet.iter_rows()
@@ -186,6 +191,20 @@ def parse(content, kind, classroom_id, max_rows=10000):
                     record = {"national_id": code, "name": discount_text(cells[1].value),
                               "code": raw_code, "description": description, "row_number": index}
                     key = (code, raw_code)
+                elif kind == "coin_awards":
+                    code, _, amount, _ = values[:4]
+                    reason = discount_text(cells[3].value)
+                    if any(values[4:]):
+                        raise ExcelError("داده‌ای در ستون بدون عنوان وجود دارد.")
+                    if not amount and not reason:
+                        continue
+                    if not fullmatch(r"[0-9]{1,6}", amount) or not 1 <= int(amount) <= MAX_COINS_PER_AWARD:
+                        raise ExcelError(f"تعداد سکه باید عدد صحیح بین ۱ و {MAX_COINS_PER_AWARD:,} باشد.")
+                    if len(reason) > 600 or INVALID_XLSX_TEXT.search(reason):
+                        raise ExcelError("توضیح باید حداکثر ۶۰۰ کاراکتر و بدون کاراکتر کنترلی نامعتبر باشد.")
+                    key = national_id(code)
+                    record = {"national_id": key, "amount": int(amount), "reason": reason or None,
+                              "row_number": index}
                 elif kind == "students":
                     name, code = values[:2]
                     code = national_id(code)

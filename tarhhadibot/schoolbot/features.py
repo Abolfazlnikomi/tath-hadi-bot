@@ -75,7 +75,9 @@ def callback_features(data):
     parts = data.split(":")
     action = parts[0]
     if action == "coins":
-        return ["coins", "excel"] if parts[1:2] == ["report"] else ["coins"]
+        return ["coins", "excel"] if len(parts) > 1 and parts[1] in (
+            "report", "batchtemplate", "batchupload", "batchconfirm",
+        ) else ["coins"]
     if action in ("upload", "export", "template") and len(parts) == 3:
         return ["excel", parts[1]]
     return {
@@ -101,6 +103,8 @@ def callback_features(data):
 
 def state_features(data):
     mode = data.get("mode", "")
+    if mode in ("coins_batch_upload", "coins_batch_confirm"):
+        return ["coins", "excel"]
     if mode.startswith("coins_"):
         return ["coins"]
     if mode == "upload":
