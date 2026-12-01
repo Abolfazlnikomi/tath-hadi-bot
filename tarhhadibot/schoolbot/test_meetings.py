@@ -260,9 +260,8 @@ class MeetingTests(unittest.TestCase):
         self.assertIn("📅 جلسات", buttons(admin))
         self.assertIn(ADMIN_SETTINGS_BUTTON, buttons(admin))
         self.send(admin, callback=f"mt:choose:{self.room_id}")
-        previous = self.last(admin)
         self.send(admin, REFRESH_BUTTON)
-        self.assertEqual(self.last(admin), previous)
+        self.assertIn(REFRESH_BUTTON, buttons(admin))
         with self.runner.sessions.begin() as session:
             self.assertEqual(session.get(Conversation, admin).data["mode"], "meeting_topic")
             session.add(Setting(key="feature:meetings", value="0"))
@@ -272,7 +271,7 @@ class MeetingTests(unittest.TestCase):
             rows = self.last(user)["reply_markup"]["inline_keyboard"]
             self.assertEqual(any(button["callback_data"] == "settings:admins" for row in rows for button in row), allowed)
         self.send(101, "/start")
-        self.assertNotIn(REFRESH_BUTTON, buttons(101))
+        self.assertIn(REFRESH_BUTTON, buttons(101))
         self.assertNotIn("📅 جلسات من", buttons(101))
         self.assertNotIn("👥 مدیریت ادمین‌ها", buttons(101))
 
@@ -289,13 +288,14 @@ class MeetingTests(unittest.TestCase):
         self.send(101, "/start")
         self.assertIn("📅 جلسات من", {button["text"] for row in self.last(101)["reply_markup"]["keyboard"] for button in row})
 
-    def test_old_refresh_labels_do_not_send_notifications(self):
-        self.send(101, "/start")
-        previous = self.last(101)
+    def test_old_refresh_labels_open_current_keyboard(self):
         for label in ("🔄 به‌روزرسانی", "بروزرسانی بات", "به روز رساني بات", "/refresh"):
             with self.subTest(label=label):
                 self.send(101, label)
-                self.assertEqual(self.last(101), previous)
+                payload = self.last(101)
+                self.assertIn("گزینه موردنظر", payload["text"])
+                self.assertIn(REFRESH_BUTTON, {button["text"] for row in payload["reply_markup"]["keyboard"]
+                                               for button in row})
 
     def test_initialize_upgrades_legacy_classrooms(self):
         engine = create_engine("sqlite://")

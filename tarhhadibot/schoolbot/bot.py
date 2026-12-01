@@ -66,7 +66,7 @@ STUDENT_MENU = [
     [HOMEWORK_BUTTON, CONSULTATION_BUTTON],
     [SURVEY_BUTTON],
     [MY_MEETINGS_BUTTON, "🎁 تخفیف‌های من"],
-    [CONTACT_BUTTON],
+    [CONTACT_BUTTON, REFRESH_BUTTON],
 ]
 ADMIN_MENU = [
     ["🏫 کلاس‌ها", "➕ ایجاد کلاس"],
@@ -78,7 +78,7 @@ ADMIN_MENU = [
     [PLAN_BUTTON, SURVEY_ADMIN_BUTTON],
     [BACKUP_BUTTON],
     [ADMIN_SETTINGS_BUTTON, "☎️ راه‌های ارتباطی"],
-    ["لغو"],
+    [REFRESH_BUTTON, "لغو"],
 ]
 
 
@@ -151,7 +151,25 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
         row = [{"text": ATTENDANCE_STAFF_BUTTON if restricted else MENTOR_PANEL}]
         if not restricted and enabled(session, "meetings"):
             row.append({"text": MENTOR_MEETING_BUTTON})
-        return {"keyboard": [row, [{"text": "لغو"}]], "resize_keyboard": True}
+        return {"keyboard": [row, [{"text": REFRESH_BUTTON}, {"text": "لغو"}]], "resize_keyboard": True}
+
+    def refresh_menu(self, session, chat_id, user_id, state, admin, attendance_staff):
+        if admin:
+            self.home(session, chat_id, True, user_id)
+        elif attendance_staff:
+            if mentor_active(session, user_id):
+                self.say(session, chat_id, "برای انتخاب کلاس، پنل حضور و غیاب را باز کنید.",
+                         self.mentor_menu(session, user_id))
+            else:
+                self.say(session, chat_id, "دسترسی مسئول حضور و غیاب غیرفعال است.", {"remove_keyboard": True})
+        elif state.data.get("mode") in STUDENT_LOGIN_MODES:
+            self.student_phone_prompt(session, chat_id, state.data["mode"])
+        elif bound_student(session, user_id, chat_id) is not None:
+            self.home(session, chat_id, False, user_id)
+        elif mentor_active(session, user_id):
+            self.say(session, chat_id, "برای مشاهده کلاس‌ها، پنل خودتان را باز کنید.", self.mentor_menu(session, user_id))
+        else:
+            self.say(session, chat_id, STUDENT_ID_PROMPT, {"remove_keyboard": True})
 
     def admin_settings_menu(self, session, chat_id, user_id):
         rows = [[(label, f"settings:{key}")] for key, label in ADMIN_SETTINGS.items()
@@ -334,13 +352,14 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
             return
         text = raw_text.strip() if isinstance(raw_text, str) else ""
         text = STUDENT_ALIASES.get(text, text)
-        if is_refresh(text):
-            return
         if blocked:
             self.say(session, chat_id, "دسترسی دانش‌آموز به بات غیرفعال است؛ با مدیریت تماس بگیرید.",
                      {"remove_keyboard": True})
             return
         if admin and self.backup_gate(session, chat_id, user_id, state, text=text, document=message.get("document")):
+            return
+        if is_refresh(text):
+            self.refresh_menu(session, chat_id, user_id, state, admin, attendance_staff)
             return
         if text.split(maxsplit=1)[:1] == ["/start"]:
             text = "/start"

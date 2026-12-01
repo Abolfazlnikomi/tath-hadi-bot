@@ -725,13 +725,18 @@ class BotTests(unittest.TestCase):
         self.message("هفتم", user=user)
         self.message("مدرسه هدایت", user=user)
 
-    def test_student_menu_keeps_contact_without_manual_refresh(self):
+    def test_student_can_refresh_menu_when_an_enabled_feature_is_not_visible_yet(self):
         self.login_student()
+        self.callback("feature:contacts:0")
+        self.message(CONTACT_BUTTON)
         payload = self.last_payload_for(25)
-        self.assertIn(CONTACT_BUTTON, self.button_texts(payload))
-        self.assertNotIn(REFRESH_BUTTON, self.button_texts(payload))
-        self.message(REFRESH_BUTTON)
+        self.assertNotIn(CONTACT_BUTTON, self.button_texts(payload))
+        self.assertIn(REFRESH_BUTTON, self.button_texts(payload))
+        self.callback("feature:contacts:1")
         self.assertEqual(self.last_payload_for(25), payload)
+        self.message(REFRESH_BUTTON)
+        self.assertIn([{"text": CONTACT_BUTTON}, {"text": REFRESH_BUTTON}],
+                      self.last_payload_for(25)["reply_markup"]["keyboard"])
 
     def test_family_phones_and_mentor_coin_permissions_are_class_scoped(self):
         other = self.educational_fixture(permissions=("family", "coins"))
@@ -1422,7 +1427,7 @@ class BotTests(unittest.TestCase):
         self.callback("feature:contacts:0")
         self.callback("feature:coins:0")
         remaining = [MY_CLASSES_BUTTON, "📝 ثبت عدم حضور", HOMEWORK_BUTTON, CONSULTATION_BUTTON,
-                     SURVEY_BUTTON, "📅 جلسات من"]
+                     SURVEY_BUTTON, "📅 جلسات من", REFRESH_BUTTON]
         self.assertEqual(self.last_payload_for(25), previous)
         self.message("🎁 تخفیف‌های من")
         self.assertIn("غیرفعال", self.latest_text())
@@ -2116,7 +2121,7 @@ class BotTests(unittest.TestCase):
             "from": {"id": admin}, "chat": {"id": admin, "type": "private"}, "text": "/start invite",
         }}
         refresh = {"update_id": 3, "message": {**start["message"], "text": REFRESH_BUTTON}}
-        results = iter([True, True, [start, refresh], True, []])
+        results = iter([True, True, [start, refresh], True, True, []])
 
         def stop_after_second_poll(method, payload=None):
             if method == "getUpdates" and payload["offset"] == 4:
@@ -2131,8 +2136,9 @@ class BotTests(unittest.TestCase):
         self.assertIn("getUpdates succeeded", " ".join(logs.output))
         self.assertIn("Meeting reminder job failed", " ".join(logs.output))
         self.assertEqual([entry.args[0] for entry in call.call_args_list],
-                         ["getMe", "deleteWebhook", "getUpdates", "sendMessage", "getUpdates"])
+                         ["getMe", "deleteWebhook", "getUpdates", "sendMessage", "sendMessage", "getUpdates"])
         self.assertIn("گزینه موردنظر", call.call_args_list[3].args[1]["text"])
+        self.assertIn(REFRESH_BUTTON, self.button_texts(call.call_args_list[4].args[1]))
 
     def test_delivery_retry_after_and_failure(self):
         self.message("/start", user=self.config.admin_id)
