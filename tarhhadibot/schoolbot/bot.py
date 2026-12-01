@@ -17,8 +17,8 @@ from .education_access import (
 from .education_models import GuardianAccount
 from .features import (
     ATTENDANCE_BUTTON, COINS_ADMIN_BUTTON, COINS_STUDENT_BUTTON, CONSULTATION_BUTTON, CONTACT_BUTTON,
-    DISCOUNTS_ADMIN_BUTTON, FEATURES, HOMEWORK_BUTTON, MY_CLASSES_BUTTON, REMINDER_BUTTON, STUDENT_MEETING_BUTTON,
-    TEXT_FEATURES, callback_features, enabled, state_features,
+    DISCOUNTS_ADMIN_BUTTON, FEATURES, HOMEWORK_BUTTON, MY_CLASSES_BUTTON, MY_MEETINGS_BUTTON, REMINDER_BUTTON,
+    STUDENT_MEETING_BUTTON, SURVEY_ADMIN_BUTTON, SURVEY_BUTTON, TEXT_FEATURES, callback_features, enabled, state_features,
 )
 from .meetings import MeetingsMixin
 from .mentor_registration import MentorRegistrationMixin
@@ -35,7 +35,7 @@ from .service import (
     get_pending_absences, members, previously_removed, purge_student, register_absence,
     revoke_student_access, validate_import,
 )
-from .surveys import SURVEY_ADMIN_BUTTON, SURVEY_BUTTON, SurveyMixin
+from .surveys import SurveyMixin
 
 REFRESH_BUTTON = "🔄 به‌روزرسانی بات"
 STUDENT_LOGIN_PHONES = {"student_login_father": "پدر", "student_login_mother": "مادر"}
@@ -65,7 +65,7 @@ STUDENT_MENU = [
     ["📝 ثبت عدم حضور", COINS_STUDENT_BUTTON],
     [HOMEWORK_BUTTON, CONSULTATION_BUTTON],
     [SURVEY_BUTTON],
-    ["📅 جلسات من", "🎁 تخفیف‌های من"],
+    [MY_MEETINGS_BUTTON, "🎁 تخفیف‌های من"],
     [CONTACT_BUTTON, REFRESH_BUTTON],
 ]
 ADMIN_MENU = [
@@ -133,7 +133,8 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
         if not admin and user_id is not None and mentor_active(session, user_id):
             markup["keyboard"].extend(self.mentor_menu(session, user_id)["keyboard"][:1])
         markup["keyboard"] = [
-            [button for button in row if enabled(session, TEXT_FEATURES.get(button["text"], ""))]
+            [button for button in row if enabled(session, TEXT_FEATURES.get(button["text"], ""))
+             and (button["text"] != MY_MEETINGS_BUTTON or enabled(session, "meetings"))]
             for row in markup["keyboard"]
         ]
         markup["keyboard"] = [row for row in markup["keyboard"] if row]
@@ -402,8 +403,8 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
             else:
                 self.parent_meeting_participant(session, chat_id, user_id, "pf:list:0")
             return
-        if not admin and text in ("📅 جلسات من", STUDENT_MEETING_BUTTON):
-            if not self.allow(session, chat_id, ["meetings"]):
+        if not admin and text in (MY_MEETINGS_BUTTON, STUDENT_MEETING_BUTTON):
+            if not self.allow(session, chat_id, ["meetings", "my_meetings"]):
                 return
             self.set_state(state)
             if text == STUDENT_MEETING_BUTTON:
@@ -481,7 +482,10 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
             self.survey_text_response(session, chat_id, user_id, state, text)
             return
         if admin and state.data.get("mode", "").startswith("survey_"):
-            self.survey_message(session, chat_id, state, text)
+            if self.allow(session, chat_id, ["surveys"]):
+                self.survey_message(session, chat_id, state, text)
+            else:
+                self.set_state(state)
             return
         if state.data.get("mode", "").startswith("consultation_"):
             self.consultation_message(session, chat_id, user_id, state, text)
@@ -1207,7 +1211,8 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
                 session.execute(update(Conversation).where(
                     Conversation.data["mode"].as_string().in_(("student_homework_form", "student_homework_confirm")),
                 ).values(data={}))
-            if feature in ("attendance", "discounts", "contacts", "coins", "consultations", "my_classes", "student_homework"):
+            if feature in ("attendance", "discounts", "contacts", "coins", "consultations", "my_classes",
+                           "student_homework", "meetings", "my_meetings", "surveys"):
                 self.refresh_student_menus(session)
             self.feature_menu(session, chat_id)
             self.home(session, chat_id, True, user_id)

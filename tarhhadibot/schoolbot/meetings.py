@@ -48,6 +48,8 @@ def keyboard(rows):
 
 
 def queue_notice(session, meeting, invite, student, kind):
+    if not enabled(session, "my_meetings"):
+        return
     detail = describe(meeting)
     if kind == "notice":
         registered = jdatetime.date.fromgregorian(date=utc(meeting.created_at).astimezone(TEHRAN).date())
@@ -66,7 +68,7 @@ def queue_notice(session, meeting, invite, student, kind):
 
 
 def schedule_reminders(session, now=None):
-    if not enabled(session, "meetings"):
+    if not all(enabled(session, feature) for feature in ("meetings", "my_meetings")):
         return
     now = now or utcnow()
     invites = session.scalars(select(MeetingInvite).join(MeetingInvite.meeting).join(MeetingInvite.student).where(
@@ -109,7 +111,8 @@ def valid_delivery(session, message, now):
     _, meeting_id, student_id, kind, *revision = message.dedupe_key.split(":")
     student = session.get(Student, int(student_id))
     meeting = session.get(Meeting, int(meeting_id))
-    if not (enabled(session, "meetings") and student and student.active and student.bale_user_id is not None
+    if not (enabled(session, "meetings") and enabled(session, "my_meetings")
+            and student and student.active and student.bale_user_id is not None
             and student.chat_id == message.payload.get("chat_id") and meeting and not meeting.cancelled
             and meeting.revision == (int(revision[0]) if revision else 1)):
         return False
@@ -185,7 +188,7 @@ class MeetingsMixin:
         self.say(session, chat_id, text, keyboard(rows) if rows else None)
 
     def registered_participant(self, session, chat_id, user_id, data):
-        if not self.allow(session, chat_id, ["meetings"]):
+        if not self.allow(session, chat_id, ["meetings", "my_meetings"]):
             return
         student = session.scalar(select(Student).where(Student.active.is_(True),
                                   Student.bale_user_id == user_id, Student.chat_id == chat_id))
@@ -222,7 +225,8 @@ class MeetingsMixin:
 
     def meeting_reason(self, session, chat_id, user_id, state, text):
         data = state.data
-        if not self.allow(session, chat_id, ["meetings"]):
+        required = ["meetings"] if data["target"] == "mf" else ["meetings", "my_meetings"]
+        if not self.allow(session, chat_id, required):
             self.set_state(state)
             return
         if (not 2 <= len(text) <= 600 or text.startswith("/") or text in ("لغو", "منوی اصلی")

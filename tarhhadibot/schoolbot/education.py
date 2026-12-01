@@ -14,10 +14,9 @@ from .education_attendance import ATTENDANCE_ROUTES, EducationAttendanceMixin
 from .education_homework import HOMEWORK_ROUTES, EducationHomeworkMixin
 from .education_models import FamilyMessage, GuardianAccount, GuardianLink, MentorClass, SessionReport, StudentObservation
 from .education_records import EducationRecordsMixin, RECORD_ROUTES
-from .features import CONSULTATION_BUTTON, enabled
+from .features import CONSULTATION_BUTTON, SURVEY_BUTTON, enabled
 from .models import Classroom, Outbox, Student
 from .planning import PLAN_BUTTON
-from .surveys import SURVEY_BUTTON
 
 
 PAGE_SIZE = 8
@@ -109,10 +108,13 @@ class EducationMixin(EducationAdminMixin, EducationAttendanceMixin, EducationHom
             return
         account.chat_id = chat_id if subscribe else None
         if subscribe:
-            rows = [[("📅 جلسات والدین", "pf:list:0")]] if enabled(session, "meetings") else []
+            rows = [[("📅 جلسات والدین", "pf:list:0")]] if all(
+                enabled(session, feature) for feature in ("meetings", "my_meetings")
+            ) else []
             if enabled(session, "consultations"):
                 rows.append([(CONSULTATION_BUTTON, "cf:list:0")])
-            rows.append([(SURVEY_BUTTON, "sv:list:0")])
+            if enabled(session, "surveys"):
+                rows.append([(SURVEY_BUTTON, "sv:list:0")])
             self.education_say(session, chat_id, "دریافت پیام خانواده فعال شد.", rows or None)
         else:
             self.say(session, chat_id, "دریافت پیام خانواده متوقف شد.")

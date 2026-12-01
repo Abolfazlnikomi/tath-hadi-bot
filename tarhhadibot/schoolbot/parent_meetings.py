@@ -100,6 +100,8 @@ def parent_response_row(meeting, stage, route="pf"):
 
 
 def queue_parent_stage(session, meeting, user_id, chat_id, stage, info, mentors=False):
+    if not mentors and not enabled(session, "my_meetings"):
+        return
     model, recipient_column = stage_model(mentors)
     if find_stage(session, model, recipient_column, meeting.id, meeting.revision, user_id, stage) is not None:
         return
@@ -126,6 +128,8 @@ def schedule_parent_meetings(session, now=None, only=None):
         query = query.where(ParentMeeting.id == only)
     for meeting in session.scalars(query):
         mentors = session.get(MentorMeeting, meeting.id) is not None
+        if not mentors and not enabled(session, "my_meetings"):
+            continue
         recipients = session.execute(meeting_recipients(meeting.id, mentors)).all()
         if not recipients:
             continue
@@ -157,6 +161,8 @@ def parent_delivery_stage(session, message, now):
     if not meeting or meeting.revision != version or not enabled(session, "meetings"):
         return None
     mentors = session.get(MentorMeeting, meeting_id) is not None
+    if not mentors and not enabled(session, "my_meetings"):
+        return None
     recipients = meeting_recipients(meeting_id, mentors).subquery()
     chat_id = session.scalar(select(recipients.c.chat_id).where(recipients.c.user_id == guardian_id))
     if chat_id is None or chat_id != message.payload.get("chat_id"):
@@ -455,10 +461,10 @@ class ParentMeetingsMixin:
         self.say(session, chat_id, "✅ تغییرات ثبت شد.", keyboard([[("مشاهده", f"{route}:view:{meeting.id}")]]))
 
     def parent_meeting_participant(self, session, chat_id, user_id, data):
-        if not self.allow(session, chat_id, ["meetings"]):
-            return
         route, action, *args = data.split(":")
         mentors = route == "mf"
+        if not self.allow(session, chat_id, ["meetings"] if mentors else ["meetings", "my_meetings"]):
+            return
         if mentors:
             account = session.get(Mentor, user_id)
             if account is None or not account.active or account.attendance_only or chat_id != user_id:

@@ -110,6 +110,28 @@ class PlanningTests(unittest.TestCase):
                 actual = set(session.scalars(select(ClassPlan.classroom_id).where(ClassPlan.year == year)))
                 self.assertEqual(actual, {self.first, self.second} if all_rooms else {self.first})
 
+    def test_survey_toggle_blocks_old_buttons_and_pending_text_response(self):
+        with self.runner.sessions.begin() as session:
+            survey = Survey(question="پیشنهاد؟", options=[], audience="students", classroom_id=self.first)
+            session.add(survey)
+            session.flush()
+            survey_id = survey.id
+        self.send(101, callback=f"sv:open:{survey_id}")
+        self.send(self.admin, callback="feature:surveys:0")
+        for actor, label in ((101, SURVEY_BUTTON), (self.admin, SURVEY_ADMIN_BUTTON)):
+            keyboard = self.last(actor).payload["reply_markup"]["keyboard"]
+            self.assertNotIn(label, {button["text"] for row in keyboard for button in row})
+        self.send(101, text="نباید ثبت شود")
+        self.assertIn("غیرفعال", self.last(101).payload["text"])
+        self.send(self.admin, callback=f"sa:export:{survey_id}")
+        self.assertIn("غیرفعال", self.last(self.admin).payload["text"])
+        with self.runner.sessions() as session:
+            self.assertIsNone(session.get(SurveyTextReply, (survey_id, 101)))
+        self.send(self.admin, callback="feature:surveys:1")
+        self.send(101, callback=f"sv:open:{survey_id}")
+        self.send(101, text="پیشنهاد جدید")
+        self.assertEqual(self.last(101).payload["text"], "با تشکر از همراهی شما")
+
     def test_text_survey_and_private_export(self):
         self.send(self.admin, callback=f"sa:draft:students:{self.first}")
         self.send(self.admin, text="پیشنهاد شما؟")

@@ -10,6 +10,9 @@ MY_CLASSES_BUTTON = "🏫 کلاس من"
 ATTENDANCE_BUTTON = "📋 حضور و غیاب"
 CONTACT_BUTTON = "☎️ ارتباط با ما"
 STUDENT_MEETING_BUTTON = "📅 جلسات دانش‌آموز"
+MY_MEETINGS_BUTTON = "📅 جلسات من"
+SURVEY_BUTTON = "🗳 نظرسنجی‌ها"
+SURVEY_ADMIN_BUTTON = "🗳 مدیریت نظرسنجی"
 HOMEWORK_BUTTON = "📚 تکالیف من"
 
 
@@ -26,6 +29,8 @@ FEATURES = {
     "broadcast": "ارسال پیام همگانی و کلاسی",
     "contacts": "راه‌های ارتباطی",
     "meetings": "جلسات و یادآوری",
+    "my_meetings": "جلسات من",
+    "surveys": "نظرسنجی‌ها",
     "coins": "امتیازات و سکه‌های هادی",
     "reminders": "یادآوری هوشمند",
     "behavior": "ثبت رفتار دانش‌آموز",
@@ -36,7 +41,7 @@ FEATURES = {
 
 TEXT_FEATURES = {
     "📅 جلسات": "meetings",
-    "📅 جلسات من": "meetings",
+    MY_MEETINGS_BUTTON: "my_meetings",
     "📋 حضور و غیاب من": "attendance",
     "📝 ثبت عدم حضور": "absence",
     "📋 گزارش درخواست‌های عدم حضور": "absence",
@@ -55,7 +60,9 @@ TEXT_FEATURES = {
     CONSULTATION_BUTTON: "consultations",
     ATTENDANCE_BUTTON: "attendance",
     CONTACT_BUTTON: "contacts",
-    STUDENT_MEETING_BUTTON: "meetings",
+    STUDENT_MEETING_BUTTON: "my_meetings",
+    SURVEY_BUTTON: "surveys",
+    SURVEY_ADMIN_BUTTON: "surveys",
 }
 
 

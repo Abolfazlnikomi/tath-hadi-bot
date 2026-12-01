@@ -7,15 +7,13 @@ from sqlalchemy import func, select, union
 from .education_access import ID_MAX, attendance_only, identifiers
 from .education_models import GuardianAccount, GuardianLink
 from .excel import INVALID_XLSX_TEXT
-from .features import enabled
+from .features import SURVEY_ADMIN_BUTTON, SURVEY_BUTTON, enabled
 from .models import Classroom, Enrollment, Outbox, Student
 from .planning_excel import survey_book, survey_text_book
 from .planning_models import Survey, SurveyTextReply, SurveyVote
 from .preferences import is_admin
 
 
-SURVEY_BUTTON = "🗳 نظرسنجی‌ها"
-SURVEY_ADMIN_BUTTON = "🗳 مدیریت نظرسنجی"
 AUDIENCES = {"students": "دانش‌آموزان", "families": "خانواده‌ها", "both": "دانش‌آموزان و خانواده‌ها"}
 SURVEY_THANKS = "با تشکر از همراهی شما"
 
@@ -52,6 +50,8 @@ def survey_eligible(session, survey, user_id, chat_id):
 
 
 def valid_survey_delivery(session, message, owner_id):
+    if not enabled(session, "surveys"):
+        return False
     key, record_id, actor_id, *_ = message.dedupe_key.split(":")
     if key == "surveyadmin":
         return is_admin(session, int(actor_id), owner_id) and (
@@ -63,6 +63,10 @@ def valid_survey_delivery(session, message, owner_id):
 
 class SurveyMixin:
     def survey_callback(self, session, chat_id, user_id, state, admin, payload):
+        if not self.allow(session, chat_id, ["surveys"]):
+            if state.data.get("mode", "").startswith("survey_"):
+                self.set_state(state)
+            return
         prefix, action, *args = payload.split(":")
         if prefix == "sv":
             self.survey_participant(session, chat_id, user_id, state, action, args)
@@ -291,6 +295,9 @@ class SurveyMixin:
             self.say(session, chat_id, SURVEY_THANKS)
 
     def survey_text_response(self, session, chat_id, user_id, state, text):
+        if not self.allow(session, chat_id, ["surveys"]):
+            self.set_state(state)
+            return
         survey = session.get(Survey, state.data["survey_id"])
         if not survey or not survey.open or survey.options or not survey_eligible(session, survey, user_id, chat_id):
             self.set_state(state)

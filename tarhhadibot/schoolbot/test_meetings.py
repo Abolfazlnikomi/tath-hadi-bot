@@ -275,6 +275,17 @@ class MeetingTests(unittest.TestCase):
         self.send(103, REFRESH_BUTTON)
         self.assertEqual(self.last(103)["reply_markup"], {"remove_keyboard": True})
 
+    def test_my_meetings_toggle_is_separate_from_admin_meetings(self):
+        admin = self.runner.config.admin_id
+        self.send(admin, callback="feature:my_meetings:0")
+        self.assertIn("📅 جلسات", {button["text"] for row in self.last(admin)["reply_markup"]["keyboard"] for button in row})
+        self.assertNotIn("📅 جلسات من", {button["text"] for row in self.last(101)["reply_markup"]["keyboard"] for button in row})
+        for callback in ("my:page:0", "pf:list:0"):
+            self.send(101, callback=callback)
+            self.assertIn("غیرفعال", self.last(101)["text"])
+        self.send(admin, callback="feature:my_meetings:1")
+        self.assertIn("📅 جلسات من", {button["text"] for row in self.last(101)["reply_markup"]["keyboard"] for button in row})
+
     def test_refresh_accepts_existing_keyboard_labels(self):
         for label in ("🔄 به‌روزرسانی", "بروزرسانی بات", "به روز رساني بات", "/refresh"):
             with self.subTest(label=label):
