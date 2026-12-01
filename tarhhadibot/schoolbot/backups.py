@@ -1,17 +1,19 @@
 import base64
+import hashlib
 import os
-import re
-import subprocess
 import tempfile
 from datetime import datetime
+from pathlib import Path
 from secrets import token_hex
 from zoneinfo import ZoneInfo
 
 import jdatetime
-from sqlalchemy import select
-from sqlalchemy.engine import make_url
+from sqlalchemy import select, update
+from sqlalchemy.exc import SQLAlchemyError
 
-from .models import Outbox, Setting, utcnow
+from .api import BaleError
+from .backup_archive import SUFFIX, ArchiveError, apply_archive, archive_rows, snapshot_archive
+from .models import Conversation, Outbox, Setting, utcnow
 from .preferences import is_admin, save_setting
 
 
@@ -38,17 +40,15 @@ def backup_markup(rows):
     return {"inline_keyboard": [[{"text": label, "callback_data": data} for label, data in row] for row in rows]}
 
 
-def backup_menu_payload(config, chat_id, period, due):
+def backup_menu_payload(config, chat_id, period, due, user_id=None):
     lines = [
         f"💾 پشتیبان‌گیری | ماه شمسی {period}",
         ("برای باز شدن پنل، بعد از ذخیرهٔ بک‌آپ روی سیستم خودتان «بک‌آپ گرفتم» را بزنید."
          if due else "در هر زمان می‌توانید از پایگاه داده نسخهٔ پشتیبان بگیرید."),
     ]
-    rows = []
-    if config.backup_age_recipient:
-        rows.append([("دریافت فایل بک‌آپ رمزگذاری‌شده", "bk:download")])
-    else:
-        lines.append("ارسال فایل از بات هنوز تنظیم نشده است. ابتدا از سرور نسخه بگیرید یا از مسئول سرور بخواهید ارسال امن را فعال کند.")
+    rows = [[("دریافت فایل بک‌آپ", "bk:download")]]
+    if user_id == config.admin_id:
+        rows.append([("بازیابی بک‌آپ", "bk:restore")])
     if due:
         rows.append([("بک‌آپ گرفتم", f"bk:ack:{period}")])
     payload = {"chat_id": chat_id, "text": "\n".join(lines)}
@@ -78,7 +78,7 @@ def schedule_backup_reminders(session, config, now=None):
         chat_id = int(destination.value) if destination else user_id
         key = f"backupnotice:{user_id}:{period}"
         if session.scalar(select(Outbox.id).where(Outbox.dedupe_key == key)) is None:
-            session.add(Outbox(method="sendMessage", payload=backup_menu_payload(config, chat_id, period, True),
+            session.add(Outbox(method="sendMessage", payload=backup_menu_payload(config, chat_id, period, True, user_id),
                                dedupe_key=key))
         save_setting(session, marker, period)
 
@@ -93,69 +93,22 @@ def valid_backup_delivery(session, config, message):
     return True
 
 
-def dump_environment(database_url, source_env):
-    url = make_url(database_url)
-    if url.get_backend_name() != "postgresql" or not url.database:
-        raise BackupError("دریافت نسخهٔ کامل فقط برای پایگاه دادهٔ PostgreSQL در دسترس است.")
-    env = {key: value for key, value in source_env.items()
-           if not key.startswith("PG") and key not in {"BALE_BOT_TOKEN", "DATABASE_URL", "LOCAL_DATABASE_URL",
-                                                       "MAIN_DATABASE_URL", "POSTGRES_PASSWORD"}}
-    connection = {"PGDATABASE": url.database, "PGHOST": url.host, "PGPORT": url.port, "PGUSER": url.username,
-                  "PGPASSWORD": url.password, "PGCONNECT_TIMEOUT": 10}
-    for option, variable in {"host": "PGHOST", "port": "PGPORT", "sslmode": "PGSSLMODE",
-                             "sslrootcert": "PGSSLROOTCERT", "sslcert": "PGSSLCERT", "sslkey": "PGSSLKEY",
-                             "channel_binding": "PGCHANNELBINDING", "hostaddr": "PGHOSTADDR",
-                             "connect_timeout": "PGCONNECT_TIMEOUT", "service": "PGSERVICE",
-                             "target_session_attrs": "PGTARGETSESSIONATTRS"}.items():
-        if option in url.query:
-            value = url.query[option]
-            connection[variable] = ",".join(value) if isinstance(value, tuple) else value
-    env.update({key: str(value) for key, value in connection.items() if value is not None})
-    return env
-
-
-def encrypted_dump(config):
-    recipient = config.backup_age_recipient
-    if not re.fullmatch(r"age1[023456789acdefghjklmnpqrstuvwxyz]{58}", recipient):
-        raise BackupError("کلید عمومی پشتیبان‌گیری روی سرور تنظیم نشده یا نامعتبر است.")
-    env = dump_environment(config.database_url, os.environ)
+def backup_document(session, config, chat_id):
     try:
-        with tempfile.TemporaryFile() as encrypted:
-            with subprocess.Popen(["pg_dump", "--no-password", "--format=custom", "--lock-wait-timeout=10000"], env=env,
-                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as dump:
-                try:
-                    subprocess.run(["age", "--encrypt", "--recipient", recipient], stdin=dump.stdout,
-                                   stdout=encrypted, stderr=subprocess.DEVNULL, check=True, timeout=120,
-                                   env={key: value for key, value in env.items() if not key.startswith("PG")})
-                    dump.stdout.close()
-                    if dump.wait(timeout=5) != 0:
-                        raise BackupError("تهیهٔ بک‌آپ از پایگاه داده ناموفق بود؛ اتصال و نسخهٔ pg_dump را بررسی کنید.")
-                finally:
-                    if dump.poll() is None:
-                        dump.kill()
-            if not 0 < encrypted.tell() <= config.backup_max_file_bytes:
-                raise BackupError("حجم فایل از سقف ارسال بات بیشتر است؛ بک‌آپ را مستقیم از سرور دریافت کنید.")
-            encrypted.seek(0)
-            return encrypted.read()
-    except FileNotFoundError:
-        raise BackupError("ابزارهای pg_dump و age روی سرور در دسترس نیستند.") from None
-    except (OSError, subprocess.SubprocessError):
-        raise BackupError("ساخت فایل رمزگذاری‌شده ناموفق بود؛ از مسئول سرور بخواهید تنظیمات را بررسی کند.") from None
-
-
-def backup_document(config, chat_id):
-    content = encrypted_dump(config)
+        content = snapshot_archive(session, config)
+    except (ArchiveError, SQLAlchemyError) as error:
+        raise BackupError(str(error) if isinstance(error, ArchiveError) else "خواندن اطلاعات برای بک‌آپ ناموفق بود.") from error
     timestamp = datetime.now(TEHRAN).strftime("%Y%m%d-%H%M%S")
     return {
         "chat_id": chat_id,
         "caption": "بک‌آپ کامل پایگاه داده (رمزگذاری‌شده). فایل را روی سیستم خود ذخیره و سپس دریافت را تأیید کنید.",
-        "_file": {"name": f"school-backup-{timestamp}.dump.age", "content_type": "application/octet-stream",
+        "_file": {"name": f"school-backup-{timestamp}{SUFFIX}", "content_type": "application/octet-stream",
                   "content": base64.b64encode(content).decode("ascii")},
     }
 
 
 class BackupMixin:
-    def backup_gate(self, session, chat_id, user_id, state, *, callback=None, text=None):
+    def backup_gate(self, session, chat_id, user_id, state, *, callback=None, text=None, document=None):
         period = backup_period()
         due = backup_due(session, self.config, user_id, period)
         if callback and callback.startswith("bk:"):
@@ -163,6 +116,12 @@ class BackupMixin:
             action = parts[1]
             if action == "download" and len(parts) == 2:
                 self.backup_request(session, chat_id, user_id)
+            elif action == "restore" and len(parts) == 2 and user_id == self.config.admin_id:
+                self.set_state(state, mode="backup_upload")
+                self.say(session, chat_id, f"فایل {SUFFIX} را همین‌جا ارسال کنید. برای انصراف «لغو» بفرستید.")
+            elif (action == "apply" and user_id == self.config.admin_id and len(parts) == 3
+                  and state.data.get("mode") == "backup_restore" and parts[2] == state.data["nonce"]):
+                self.backup_restore(session, chat_id, user_id, state)
             elif action == "ack" and parts == ["bk", "ack", period] and due:
                 nonce = token_hex(8)
                 self.set_state(state, mode="backup_ack", period=period, nonce=nonce)
@@ -175,19 +134,30 @@ class BackupMixin:
                 self.audit(session, user_id, "backup_confirmed", period=period)
                 self.say(session, chat_id, "تأیید بک‌آپ ثبت شد؛ پنل ادمین باز است.", self.menu(session, True, user_id))
             else:
-                if state.data.get("mode") == "backup_ack":
+                if state.data.get("mode", "").startswith("backup_"):
                     self.set_state(state)
-                self.queue(session, "sendMessage", backup_menu_payload(self.config, chat_id, period, due))
+                self.queue(session, "sendMessage", backup_menu_payload(self.config, chat_id, period, due, user_id))
             return True
-        if due or text in (BACKUP_BUTTON, "/backup"):
-            self.queue(session, "sendMessage", backup_menu_payload(self.config, chat_id, period, due))
+        if text in (BACKUP_BUTTON, "/backup"):
+            self.set_state(state)
+            self.backup_request(session, chat_id, user_id)
+            self.queue(session, "sendMessage", backup_menu_payload(self.config, chat_id, period, due, user_id))
+            return True
+        if user_id == self.config.admin_id and state.data.get("mode") in ("backup_upload", "backup_restore"):
+            if text in ("لغو", "/cancel", "/start", "منوی اصلی"):
+                self.set_state(state)
+                self.queue(session, "sendMessage", backup_menu_payload(self.config, chat_id, period, due, user_id))
+            elif state.data["mode"] == "backup_upload" and isinstance(document, dict):
+                self.backup_preview(session, chat_id, state, document)
+            else:
+                self.say(session, chat_id, f"فایل {SUFFIX} را بفرستید یا از دکمهٔ تأیید و لغو استفاده کنید.")
+            return True
+        if due:
+            self.queue(session, "sendMessage", backup_menu_payload(self.config, chat_id, period, due, user_id))
             return True
         return False
 
     def backup_request(self, session, chat_id, user_id):
-        if not self.config.backup_age_recipient:
-            self.say(session, chat_id, "ارسال از بات تنظیم نشده است؛ نسخه را مستقیم از سرور دریافت کنید.")
-            return
         if session.scalar(select(Outbox.id).where(
             Outbox.method == BACKUP_METHOD, Outbox.status == "pending",
             Outbox.dedupe_key.startswith(f"backupfile:{user_id}:"),
@@ -197,3 +167,46 @@ class BackupMixin:
         session.add(Outbox(method=BACKUP_METHOD, payload={"chat_id": chat_id}, dedupe_key=f"backupfile:{user_id}:{token_hex(12)}"))
         self.audit(session, user_id, "backup_requested")
         self.say(session, chat_id, "درخواست ساخت بک‌آپ ثبت شد. پس از دریافت فایل، آن را روی سیستم خود ذخیره کنید.")
+
+    def backup_preview(self, session, chat_id, state, document):
+        try:
+            content = self.api.download_document(document, SUFFIX, self.config.backup_max_file_bytes)
+            records = archive_rows(self.config, content)
+        except (BaleError, ValueError):
+            self.say(session, chat_id, "فایل معتبر نیست یا دریافت نشد. فایل بک‌آپ ساخته‌شده توسط همین بات را دوباره بفرستید.")
+            return
+        nonce = token_hex(8)
+        self.set_state(state, mode="backup_restore", nonce=nonce, digest=hashlib.sha256(content).hexdigest(),
+                       document={key: document[key] for key in ("file_id", "file_name", "file_size") if key in document})
+        self.say(session, chat_id, f"فایل معتبر است: {len(records['classrooms'])} کلاس و "
+                 f"{len(records['students'])} دانش‌آموز. بازیابی، داده‌های فعلی را با محتوای فایل جایگزین می‌کند.",
+                 backup_markup([[("تأیید جایگزینی داده‌ها", f"bk:apply:{nonce}"), ("لغو", "bk:menu")]]))
+
+    def backup_restore(self, session, chat_id, user_id, state):
+        data = state.data
+        self.set_state(state)
+        try:
+            content = self.api.download_document(data["document"], SUFFIX, self.config.backup_max_file_bytes)
+            if hashlib.sha256(content).hexdigest() != data["digest"]:
+                raise ArchiveError("فایل از زمان پیش‌نمایش تغییر کرده است.")
+            records = archive_rows(self.config, content)
+            fallback = snapshot_archive(session, self.config)
+            folder = Path(self.config.backup_identity_file).expanduser().parent
+            with tempfile.NamedTemporaryFile(dir=folder, prefix="restore-", delete=False) as output:
+                temporary = Path(output.name)
+                output.write(fallback)
+            try:
+                os.replace(temporary, folder / f"before-restore{SUFFIX}")
+            finally:
+                temporary.unlink(missing_ok=True)
+            apply_archive(session, records)
+        except (BaleError, ValueError, SQLAlchemyError, OSError):
+            self.say(session, chat_id, "بازیابی انجام نشد؛ داده‌های فعلی حفظ شدند. فایل را دوباره بررسی و ارسال کنید.")
+            return
+        session.execute(update(Conversation).values(data={}))
+        session.execute(update(Outbox).where(Outbox.status == "pending",
+                                             Outbox.method != "answerCallbackQuery",
+                                             ~Outbox.dedupe_key.startswith("backupnotice:") | Outbox.dedupe_key.is_(None))
+                        .values(status="expired", payload={}))
+        self.audit(session, user_id, "backup_restored", tables=len(records))
+        self.say(session, chat_id, "بازیابی انجام شد. نسخهٔ قبل از بازیابی هم به‌صورت رمزگذاری‌شده روی سرور نگه داشته شد.")

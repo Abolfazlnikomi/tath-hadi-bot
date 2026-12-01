@@ -344,7 +344,7 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
             return
         text = raw_text.strip() if isinstance(raw_text, str) else ""
         text = STUDENT_ALIASES.get(text, text)
-        if admin and self.backup_gate(session, chat_id, user_id, state, text=text):
+        if admin and self.backup_gate(session, chat_id, user_id, state, text=text, document=message.get("document")):
             return
         if text.split(maxsplit=1)[:1] == ["/start"]:
             text = "/start"
@@ -476,6 +476,9 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
             return
         if admin and state.data.get("mode", "").startswith("plan_"):
             self.plan_message(session, chat_id, user_id, state, message, text)
+            return
+        if state.data.get("mode") == "survey_response":
+            self.survey_text_response(session, chat_id, user_id, state, text)
             return
         if admin and state.data.get("mode", "").startswith("survey_"):
             self.survey_message(session, chat_id, state, text)

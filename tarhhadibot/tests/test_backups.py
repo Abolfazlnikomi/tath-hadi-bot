@@ -1,19 +1,24 @@
 import unittest
 from datetime import datetime, timezone
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from sqlalchemy import create_engine, select
 
-from schoolbot.backups import BACKUP_BUTTON, BackupError, backup_period, dump_environment, schedule_backup_reminders
+from schoolbot.backup_archive import ArchiveError, SUFFIX, archive_rows, snapshot_archive
+from schoolbot.backups import BACKUP_BUTTON, backup_period, schedule_backup_reminders
 from schoolbot.config import Config
-from schoolbot.models import Outbox, Setting
+from schoolbot.models import Classroom, Outbox, Setting
 from schoolbot.runtime import Runner
 from schoolbot.test_meetings import FakeAPI
 
 
 class BackupTests(unittest.TestCase):
     def setUp(self):
-        self.config = Config("test-token", "unused", admin_id=10, backup_age_recipient="age-test-key")
+        directory = self.enterContext(TemporaryDirectory())
+        self.identity = Path(directory) / "backup.agekey"
+        self.config = Config("test-token", "unused", admin_id=10, backup_identity_file=str(self.identity))
         self.api = FakeAPI()
         self.api.calls = []
         self.runner = Runner(self.config, self.api, create_engine("sqlite://"))
@@ -22,11 +27,13 @@ class BackupTests(unittest.TestCase):
         with self.runner.sessions.begin() as session:
             session.add_all([Setting(key="admin:11", value="1"), Setting(key="admin_chat:11", value="111")])
 
-    def send(self, actor, *, text=None, callback=None):
+    def send(self, actor, *, text=None, callback=None, document=None):
         sender = {"id": actor}
         message = {"chat": {"id": actor, "type": "private"}, "from": sender}
         if text is not None:
             message["text"] = text
+        if document is not None:
+            message["document"] = document
         update = {"message": message} if callback is None else {
             "callback_query": {"id": "1", "from": sender, "message": message, "data": callback},
         }
@@ -79,25 +86,52 @@ class BackupTests(unittest.TestCase):
         self.send(12, callback="bk:download")
         self.send(10, callback="bk:download")
         self.send(10, callback="bk:download")
-        with patch("schoolbot.backups.encrypted_dump", return_value=b"encrypted"):
+        with patch("schoolbot.backups.snapshot_archive", return_value=b"encrypted"):
             while self.runner.deliver_one():
                 pass
         documents = [payload for method, payload in self.api.calls if method == "sendDocument"]
         self.assertEqual(len(documents), 1)
         self.assertEqual(documents[0]["chat_id"], 10)
-        self.assertTrue(documents[0]["_file"]["name"].endswith(".dump.age"))
+        self.assertTrue(documents[0]["_file"]["name"].endswith(".schoolbackup.age"))
         with self.runner.sessions() as session:
             job = session.scalars(select(Outbox).where(Outbox.method == "backup_snapshot")).one()
             self.assertEqual(job.payload, {})
         self.send(10, callback="bk:download")
-        with patch("schoolbot.backups.encrypted_dump", side_effect=BackupError("ساخت فایل ناموفق بود")):
+        with patch("schoolbot.backups.snapshot_archive", side_effect=ArchiveError("ساخت فایل ناموفق بود")):
             while self.runner.deliver_one():
                 pass
         self.assertTrue(any(payload.get("text") == "ساخت فایل ناموفق بود" for _, payload in self.api.calls))
 
-    def test_dump_targets_active_database_without_logging_credentials(self):
-        env = dump_environment("postgresql+psycopg://someone:p%40ss@db:5433/school?sslmode=require",
-                               {"PATH": "bin", "BALE_BOT_TOKEN": "other", "PGSERVICE": "wrong"})
-        self.assertEqual(env, {"PATH": "bin", "PGDATABASE": "school", "PGHOST": "db", "PGPORT": "5433",
-                               "PGUSER": "someone", "PGPASSWORD": "p@ss", "PGSSLMODE": "require",
-                               "PGCONNECT_TIMEOUT": "10"})
+    def test_restore_roundtrip_and_modified_file(self):
+        header = b"age-encryption.org/v1\n"
+
+        def test_age(command, content=None):
+            if command[0] == "age-keygen":
+                return b"# public key: age1example\nTEST-SECRET\n"
+            return header + content if "--encrypt" in command else content[len(header):]
+
+        with patch("schoolbot.backup_archive.age_call", side_effect=test_age):
+            with self.runner.sessions.begin() as session:
+                session.add(Classroom(title="original"))
+            with self.runner.sessions.begin() as session:
+                content = snapshot_archive(session, self.config)
+            with self.assertRaises(ArchiveError):
+                archive_rows(self.config, content + b"tampered")
+            with self.runner.sessions.begin() as session:
+                session.scalar(select(Classroom)).title = "current"
+                session.add(Setting(key="admin:99", value="1"))
+            self.api.download_document = lambda *args: content
+            self.send(11, callback="bk:restore")
+            self.assertNotIn("فایل .schoolbackup", self.latest(11)["text"])
+            self.send(10, callback="bk:restore")
+            self.send(10, document={"file_id": "archive", "file_name": f"school{SUFFIX}"})
+            confirm = self.latest(10)["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+            with self.runner.sessions() as session:
+                self.assertEqual(session.scalar(select(Classroom)).title, "current")
+            self.send(10, callback=confirm)
+            self.assertIn("بازیابی انجام شد", self.latest(10)["text"])
+            with self.runner.sessions() as session:
+                self.assertEqual(session.scalar(select(Classroom)).title, "original")
+                self.assertIsNotNone(session.get(Setting, "admin:99"))
+            fallback = archive_rows(self.config, self.identity.with_name(f"before-restore{SUFFIX}").read_bytes())
+            self.assertEqual(fallback["classrooms"][0]["title"], "current")

@@ -216,3 +216,27 @@ def survey_book(question, audience, counts, classroom=None):
     append_text(sheet, ["سؤال", question])
     append_text(sheet, ["مخاطبان", audience, classroom or "همهٔ کلاس‌ها"])
     return save_book(book)
+
+
+def survey_text_book(question, audience, replies, classroom=None):
+    workbook = Workbook()
+    responses = workbook.active
+    responses.title = "پاسخ‌های متنی"
+    responses.append(["شماره", "متن پاسخ"])
+    total = 0
+    for total, reply in enumerate(replies, 1):
+        append_text(responses, [total, reply])
+    style_table(responses, (14, 90))
+    summary = workbook.create_sheet("آمار")
+    summary.append(["شاخص", "تعداد"])
+    append_text(summary, ["پاسخ‌های ثبت‌شده", total])
+    style_table(summary, (55, 18))
+    append_text(summary, ["سؤال", question])
+    append_text(summary, ["مخاطبان", audience, classroom or "همهٔ کلاس‌ها"])
+    chart = BarChart()
+    chart.title = "تعداد پاسخ‌های متنی"
+    chart.legend = None
+    chart.add_data(Reference(summary, min_col=2, min_row=1, max_row=2), titles_from_data=True)
+    chart.set_categories(Reference(summary, min_col=1, min_row=2, max_row=2))
+    summary.add_chart(chart, "E2")
+    return save_book(workbook)

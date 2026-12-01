@@ -18,8 +18,8 @@ class Config:
     max_excel_rows: int = 10000
     contact_text: str = "برای دریافت اطلاعات با مدیریت تماس بگیرید."
     backup_required: bool = True
-    backup_age_recipient: str = ""
     backup_max_file_bytes: int = 5 * 1024 * 1024
+    backup_identity_file: str = str(Path.home() / ".schoolbot" / "backup.agekey")
 
     @classmethod
     def from_env(cls):
@@ -58,6 +58,6 @@ class Config:
             max_file_bytes=max_file_bytes,
             max_excel_rows=max_excel_rows,
             contact_text=os.getenv("CONTACT_TEXT", cls.contact_text),
-            backup_age_recipient=os.getenv("BACKUP_AGE_RECIPIENT", "").strip(),
             backup_max_file_bytes=backup_max_file_bytes,
+            backup_identity_file=os.getenv("BACKUP_IDENTITY_FILE") or cls.backup_identity_file,
         )

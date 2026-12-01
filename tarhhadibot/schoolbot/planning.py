@@ -7,6 +7,7 @@ from sqlalchemy import select
 from .api import BaleError
 from .education_access import ID_MAX, class_access, identifiers
 from .excel import ExcelError, normalize, today
+from .education_models import MentorClass
 from .models import Classroom, Outbox
 from .planning_excel import ACTIVITIES, HEADERS, SEASONS, plan_book, read_plan
 from .planning_models import ClassPlan
@@ -20,10 +21,58 @@ class PlanningMixin:
         self.set_state(state)
         self.education_page(session, chat_id, select(Classroom).order_by(Classroom.title, Classroom.id),
                             page, "gp:classes", "گانت‌چارت | کلاس را انتخاب کنید.",
-                            lambda classroom: (classroom.title, f"gp:list:{classroom.id}:0"))
+                            lambda classroom: (classroom.title, f"gp:list:{classroom.id}:0"),
+                            [("ثبت و ارسال گروهی", "gp:batch")])
+
+    def plan_batch_menu(self, session, chat_id, state, page):
+        rooms = list(session.scalars(select(Classroom).order_by(Classroom.id).offset(page * 8).limit(9)))
+        selected = state.data["selected"]
+        nonce = state.data["nonce"]
+        rows = [[(("✅ " if room.id in selected else "") + room.title,
+                 f"gp:toggle:{nonce}:{room.id}:{page}")] for room in rooms[:8]]
+        navigation = []
+        if page:
+            navigation.append(("قبلی", f"gp:page:{nonce}:{page - 1}"))
+        if len(rooms) > 8:
+            navigation.append(("بعدی", f"gp:page:{nonce}:{page + 1}"))
+        if navigation:
+            rows.append(navigation)
+        rows.extend([[("همهٔ کلاس‌ها", f"gp:batchall:{nonce}"),
+                      (f"ادامه با {len(selected)} کلاس", f"gp:batchnext:{nonce}")],
+                     [("لغو", "gp:classes:0")]])
+        self.education_say(session, chat_id, "کلاس‌ها را انتخاب کنید. برنامه برای مربیان مجاز هر کلاس هم اعلام می‌شود.", rows)
+
+    def plan_batch_callback(self, session, chat_id, state, action, args):
+        if action == "batch" and not args:
+            self.set_state(state, mode="plan_pick", selected=[], nonce=secrets.token_hex(8))
+            self.plan_batch_menu(session, chat_id, state, 0)
+            return
+        data = state.data
+        if not args or data.get("mode") != "plan_pick" or args[0] != data["nonce"]:
+            return
+        if action in ("toggle", "page"):
+            values = identifiers(args[1:], *([ID_MAX] * (2 if action == "toggle" else 1)))
+            if values is None:
+                return
+            if action == "toggle" and session.get(Classroom, values[0]) is not None:
+                selected = set(data["selected"]) ^ {values[0]}
+                self.set_state(state, **(data | {"selected": sorted(selected)}))
+            self.plan_batch_menu(session, chat_id, state, values[-1])
+        elif len(args) == 1:
+            targets = (list(session.scalars(select(Classroom.id).order_by(Classroom.id)))
+                       if action == "batchall" else data["selected"])
+            if not targets:
+                self.say(session, chat_id, "حداقل یک کلاس انتخاب کنید.")
+                return
+            self.set_state(state, mode="plan_year", classroom_id=0, targets=targets)
+            self.say(session, chat_id, f"سال شمسی گانت‌چارت را وارد کنید (مثلاً {today()[1][:4]}).")
 
     def plan_callback(self, session, chat_id, user_id, state, admin, payload):
         _, action, *args = payload.split(":")
+        if action in ("batch", "toggle", "page", "batchall", "batchnext"):
+            if admin and self.allow(session, chat_id, ["excel"]):
+                self.plan_batch_callback(session, chat_id, state, action, args)
+            return
         if action in ("confirm", "cancel"):
             if (len(args) != 1 or not admin or state.data.get("mode") != "plan_confirm"
                     or args[0] != state.data.get("nonce")):
@@ -136,8 +185,14 @@ class PlanningMixin:
 
     def plan_message(self, session, chat_id, user_id, state, message, text):
         data = state.data
-        classroom = session.get(Classroom, data["classroom_id"])
-        if classroom is None:
+        if data["mode"] == "plan_pick":
+            self.say(session, chat_id, "کلاس‌ها را با دکمه‌ها انتخاب کنید.")
+            return
+        targets = data.get("targets")
+        classroom_id = data["classroom_id"]
+        classroom = None if targets else session.get(Classroom, classroom_id)
+        title = f"{len(targets)} کلاس منتخب" if targets else (classroom.title if classroom else "")
+        if not title:
             self.set_state(state)
             self.say(session, chat_id, "کلاس دیگر در دسترس نیست.")
         elif data["mode"] == "plan_year":
@@ -145,7 +200,20 @@ class PlanningMixin:
             if not value or value[0] < 1300:
                 self.say(session, chat_id, "یک سال شمسی چهاررقمی بین ۱۳۰۰ و ۱۶۰۰ وارد کنید.")
                 return
-            self.plan_template(session, chat_id, user_id, state, classroom, value[0])
+            if not targets:
+                self.plan_template(session, chat_id, user_id, state, classroom, value[0])
+                return
+            if not self.allow(session, chat_id, ["excel"]):
+                return
+            year = value[0]
+            revisions = {}
+            for target in targets:
+                current = session.get(ClassPlan, (target, year))
+                revisions[str(target)] = current.revision if current else None
+            self.meeting_document(session, chat_id, plan_book(0, title, year), f"group-plan-{year}.xlsx",
+                                  f"قالب برنامهٔ گروهی | {year}")
+            self.set_state(state, mode="plan_upload", classroom_id=0, year=year, targets=targets, revisions=revisions)
+            self.say(session, chat_id, "قالب تکمیل‌شده را همین‌جا بفرستید؛ پس از تأیید، برنامهٔ قبلی این سال در کلاس‌های منتخب جایگزین می‌شود.")
         elif data["mode"] == "plan_upload":
             if not self.allow(session, chat_id, ["excel"]):
                 return
@@ -154,7 +222,7 @@ class PlanningMixin:
                 self.say(session, chat_id, "لطفاً فایل تکمیل‌شده با پسوند xlsx را بفرستید.")
                 return
             try:
-                days = read_plan(self.api.download(document), classroom.id, data["year"])
+                days = read_plan(self.api.download(document), classroom_id, data["year"])
             except (ExcelError, ValueError) as error:
                 self.say(session, chat_id, str(error))
                 return
@@ -162,12 +230,12 @@ class PlanningMixin:
                 self.say(session, chat_id, "دریافت فایل ناموفق بود؛ دوباره ارسال کنید.")
                 return
             nonce = secrets.token_hex(8)
-            fields = {key: data[key] for key in ("classroom_id", "year", "revision")}
+            fields = {key: value for key, value in data.items() if key != "mode"}
             self.set_state(state, mode="plan_confirm", nonce=nonce, days=days, **fields)
             counts = Counter(day[1] for day in days)
             summary = "، ".join(f"{season}: {counts[season]}" for season in SEASONS)
             self.education_say(session, chat_id,
-                               f"{classroom.title} | {data['year']}\n{len(days)} روز: {summary}\n"
+                               f"{title} | {data['year']}\n{len(days)} روز: {summary}\n"
                                f"اولین روز: {days[0][0]} | آخرین روز: {days[-1][0]}\nکل برنامهٔ این سال ثبت شود؟",
                                [[("تأیید ثبت", f"gp:confirm:{nonce}"), ("لغو", f"gp:cancel:{nonce}")]])
         else:
@@ -177,6 +245,9 @@ class PlanningMixin:
         data = state.data
         classroom_id, year = data["classroom_id"], data["year"]
         self.set_state(state)
+        if data.get("targets"):
+            self.plan_batch_commit(session, chat_id, user_id, data)
+            return
         if not self.allow(session, chat_id, ["excel"]) or session.get(Classroom, classroom_id) is None:
             return
         plan = session.get(ClassPlan, (classroom_id, year))
@@ -190,3 +261,29 @@ class PlanningMixin:
             plan.days, plan.revision = data["days"], revision
         self.audit(session, user_id, "class_plan_saved", classroom_id=classroom_id, year=year, days=len(data["days"]))
         self.education_say(session, chat_id, "گانت‌چارت ثبت شد.", [[("مشاهده برنامه", f"gp:view:{classroom_id}:{year}")]])
+
+    def plan_batch_commit(self, session, chat_id, user_id, data):
+        if not self.allow(session, chat_id, ["excel"]):
+            return
+        year = data["year"]
+        targets = data["targets"]
+        rooms = [session.get(Classroom, target) for target in targets]
+        plans = [session.get(ClassPlan, (target, year)) for target in targets]
+        if any(room is None or (plan.revision if plan else None) != data["revisions"][str(target)]
+               for target, room, plan in zip(targets, rooms, plans)):
+            self.say(session, chat_id, "یکی از کلاس‌ها یا برنامه‌ها تغییر کرده است؛ فرایند را دوباره آغاز کنید.")
+            return
+        for room, plan in zip(rooms, plans):
+            revision = secrets.token_hex(12)
+            if plan is None:
+                session.add(ClassPlan(classroom_id=room.id, year=year, days=data["days"], revision=revision))
+            else:
+                plan.days, plan.revision = data["days"], revision
+            mentors = session.scalars(select(MentorClass.mentor_id).where(MentorClass.classroom_id == room.id))
+            for mentor_id in mentors:
+                if class_access(session, self.config.admin_id, mentor_id, room.id, "plan"):
+                    self.education_say(session, mentor_id, f"برنامهٔ سال {year} کلاس «{room.title}» منتشر شد.",
+                                       [[("مشاهده برنامه", f"gp:view:{room.id}:{year}")]],
+                                       (mentor_id, room.id, "plan", 0))
+        self.audit(session, user_id, "class_plan_batch_saved", classroom_ids=targets, year=year)
+        self.say(session, chat_id, f"گانت‌چارت در {len(targets)} کلاس ثبت شد و به مربیان مجاز اطلاع داده شد.")

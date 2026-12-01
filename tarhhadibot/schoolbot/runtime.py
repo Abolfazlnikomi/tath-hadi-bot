@@ -203,7 +203,7 @@ class Runner:
                 return True
             try:
                 if message.method == BACKUP_METHOD:
-                    self.api.call("sendDocument", backup_document(self.config, message.payload["chat_id"]))
+                    self.api.call("sendDocument", backup_document(session, self.config, message.payload["chat_id"]))
                 else:
                     self.api.call(message.method, message.payload)
             except BackupError as error:

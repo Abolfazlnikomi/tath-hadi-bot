@@ -83,14 +83,17 @@ class BaleAPI:
             self.next_request = max(self.next_request, time.monotonic() + self.config.send_interval)
 
     def download(self, document):
+        return self.download_document(document, ".xlsx", self.config.max_file_bytes)
+
+    def download_document(self, document, suffix, limit):
         file_id, name, size = document.get("file_id"), document.get("file_name"), document.get("file_size", 0)
         if not isinstance(file_id, str) or not file_id or type(size) is not int or size < 0:
             raise ValueError("اطلاعات فایل معتبر نیست؛ فایل را دوباره ارسال کنید.")
-        if size > self.config.max_file_bytes:
+        if size > limit:
             raise ValueError("حجم فایل بیش از حد مجاز است.")
-        if not isinstance(name, str) or not name.lower().endswith(".xlsx"):
-            raise ValueError("فقط فایل xlsx مجاز است.")
-        return self._download_file(file_id, self.config.max_file_bytes)
+        if not isinstance(name, str) or not name.lower().endswith(suffix):
+            raise ValueError(f"فقط فایل {suffix.lstrip('.')} مجاز است.")
+        return self._download_file(file_id, limit)
 
     def validate_photo(self, file_id, limit):
         if not self._download_file(file_id, limit):

@@ -15,6 +15,8 @@ services:
     restart: unless-stopped
   bot:
     build: .
+    volumes:
+      - bot_backup_keys:/home/bot/.schoolbot
     env_file: .env
     environment:
       DATABASE_TARGET: default
@@ -26,3 +28,4 @@ services:
     stop_grace_period: 60s
 volumes:
   postgres_data:
+  bot_backup_keys:

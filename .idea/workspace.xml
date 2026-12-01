@@ -2,7 +2,22 @@
 <project version="4">
   <component name="ChangeListManager">
     <list default="true" id="df18c4f6-24ab-44b1-ad50-7a1ea56a0574" name="Changes" comment="">
-      <change beforePath="$PROJECT_DIR$/.idea/workspace.xml" beforeDir="false" afterPath="$PROJECT_DIR$/.idea/workspace.xml" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/tarhhadibot/.env.example" beforeDir="false" afterPath="$PROJECT_DIR$/tarhhadibot/.env.example" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/tarhhadibot/Dockerfile" beforeDir="false" afterPath="$PROJECT_DIR$/tarhhadibot/Dockerfile" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/tarhhadibot/README.md" beforeDir="false" afterPath="$PROJECT_DIR$/tarhhadibot/README.md" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/tarhhadibot/compose.main.yaml" beforeDir="false" afterPath="$PROJECT_DIR$/tarhhadibot/compose.main.yaml" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/tarhhadibot/compose.yaml" beforeDir="false" afterPath="$PROJECT_DIR$/tarhhadibot/compose.yaml" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/tarhhadibot/schoolbot/api.py" beforeDir="false" afterPath="$PROJECT_DIR$/tarhhadibot/schoolbot/api.py" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/tarhhadibot/schoolbot/backups.py" beforeDir="false" afterPath="$PROJECT_DIR$/tarhhadibot/schoolbot/backups.py" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/tarhhadibot/schoolbot/bot.py" beforeDir="false" afterPath="$PROJECT_DIR$/tarhhadibot/schoolbot/bot.py" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/tarhhadibot/schoolbot/config.py" beforeDir="false" afterPath="$PROJECT_DIR$/tarhhadibot/schoolbot/config.py" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/tarhhadibot/schoolbot/planning.py" beforeDir="false" afterPath="$PROJECT_DIR$/tarhhadibot/schoolbot/planning.py" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/tarhhadibot/schoolbot/planning_excel.py" beforeDir="false" afterPath="$PROJECT_DIR$/tarhhadibot/schoolbot/planning_excel.py" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/tarhhadibot/schoolbot/planning_models.py" beforeDir="false" afterPath="$PROJECT_DIR$/tarhhadibot/schoolbot/planning_models.py" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/tarhhadibot/schoolbot/runtime.py" beforeDir="false" afterPath="$PROJECT_DIR$/tarhhadibot/schoolbot/runtime.py" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/tarhhadibot/schoolbot/surveys.py" beforeDir="false" afterPath="$PROJECT_DIR$/tarhhadibot/schoolbot/surveys.py" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/tarhhadibot/tests/test_backups.py" beforeDir="false" afterPath="$PROJECT_DIR$/tarhhadibot/tests/test_backups.py" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/tarhhadibot/tests/test_planning.py" beforeDir="false" afterPath="$PROJECT_DIR$/tarhhadibot/tests/test_planning.py" afterDir="false" />
     </list>
     <option name="SHOW_DIALOG" value="false" />
     <option name="HIGHLIGHT_CONFLICTS" value="true" />
@@ -50,6 +65,7 @@
       <workItem from="1795935443745" duration="1850000" />
       <workItem from="1795938993929" duration="76000" />
       <workItem from="1795963811899" duration="2519000" />
+      <workItem from="1796112071977" duration="708000" />
     </task>
     <servers />
   </component>

@@ -9,14 +9,15 @@ from .education_models import GuardianAccount, GuardianLink
 from .excel import INVALID_XLSX_TEXT
 from .features import enabled
 from .models import Classroom, Enrollment, Outbox, Student
-from .planning_excel import survey_book
-from .planning_models import Survey, SurveyVote
+from .planning_excel import survey_book, survey_text_book
+from .planning_models import Survey, SurveyTextReply, SurveyVote
 from .preferences import is_admin
 
 
 SURVEY_BUTTON = "🗳 نظرسنجی‌ها"
 SURVEY_ADMIN_BUTTON = "🗳 مدیریت نظرسنجی"
 AUDIENCES = {"students": "دانش‌آموزان", "families": "خانواده‌ها", "both": "دانش‌آموزان و خانواده‌ها"}
+SURVEY_THANKS = "با تشکر از همراهی شما"
 
 
 def survey_recipients(survey):
@@ -64,10 +65,43 @@ class SurveyMixin:
     def survey_callback(self, session, chat_id, user_id, state, admin, payload):
         prefix, action, *args = payload.split(":")
         if prefix == "sv":
-            self.survey_participant(session, chat_id, user_id, action, args)
+            self.survey_participant(session, chat_id, user_id, state, action, args)
             return
         if not admin:
             self.say(session, chat_id, "مدیریت و نتایج نظرسنجی فقط برای ادمین قابل مشاهده است.")
+            return
+        if action == "type":
+            data = state.data
+            if data.get("mode") != "survey_type" or len(args) != 2 or args[1] != data["nonce"]:
+                return
+            if args[0] == "choice":
+                self.set_state(state, **({key: value for key, value in data.items() if key != "nonce"} | {"mode": "survey_options"}))
+                self.say(session, chat_id, "۲ تا ۸ گزینهٔ متفاوت بفرستید؛ هر گزینه در یک خط (حداکثر ۷۰ نویسه).")
+            elif args[0] == "text":
+                self.survey_preview(session, chat_id, state, data, [])
+            return
+        if action == "reply":
+            values = identifiers(args, ID_MAX, ID_MAX)
+            if values is None:
+                return
+            survey = session.get(Survey, values[0])
+            if survey is None or survey.options:
+                return
+            index = values[1]
+            replies = list(session.scalars(select(SurveyTextReply.body).where(SurveyTextReply.survey_id == survey.id)
+                                           .order_by(SurveyTextReply.voter_id).offset(index).limit(2)))
+            rows = [[("بازگشت به نتایج", f"sa:view:{survey.id}")]]
+            nav = []
+            if index:
+                nav.append(("قبلی", f"sa:reply:{survey.id}:{index - 1}"))
+            if len(replies) > 1:
+                nav.append(("بعدی", f"sa:reply:{survey.id}:{index + 1}"))
+            if nav:
+                rows.insert(0, nav)
+            session.add(Outbox(method="sendMessage", payload={
+                "chat_id": chat_id, "text": f"پاسخ {index + 1}\n{replies[0]}" if replies else "پاسخی پیدا نشد.",
+                "reply_markup": self.survey_markup(rows),
+            }, dedupe_key=f"surveyadmin:{survey.id}:{user_id}:{secrets.token_hex(12)}"))
             return
         if action in ("publish", "cancel"):
             if len(args) != 1 or state.data.get("mode") != "survey_confirm" or args[0] != state.data["nonce"]:
@@ -118,16 +152,23 @@ class SurveyMixin:
             SurveyVote.survey_id == survey.id,
         ).group_by(SurveyVote.choice)).all())
         counts = [(option, tallies.get(index, 0)) for index, option in enumerate(survey.options)]
-        total = sum(count for _, count in counts)
+        total = (sum(count for _, count in counts) if survey.options else session.scalar(
+            select(func.count()).select_from(SurveyTextReply).where(SurveyTextReply.survey_id == survey.id)))
         classroom = session.get(Classroom, survey.classroom_id) if survey.classroom_id is not None else None
         audience = AUDIENCES[survey.audience]
         delivery = f"surveyadmin:{survey.id}:{user_id}:{secrets.token_hex(12)}"
         if action == "export":
             if not self.allow(session, chat_id, ["excel"]):
                 return
-            content = survey_book(survey.question, audience, counts, classroom.title if classroom else None)
+            room = classroom.title if classroom else None
+            if survey.options:
+                content = survey_book(survey.question, audience, counts, room)
+            else:
+                replies = session.scalars(select(SurveyTextReply.body).where(SurveyTextReply.survey_id == survey.id)
+                                          .order_by(SurveyTextReply.voter_id))
+                content = survey_text_book(survey.question, audience, replies, room)
             session.add(Outbox(method="sendDocument", payload={
-                "chat_id": chat_id, "caption": "نتیجهٔ نظرسنجی (فقط آمار کلی)",
+                "chat_id": chat_id, "caption": "نتیجهٔ نظرسنجی (بدون نام پاسخ‌دهندگان)",
                 "_file": {"name": f"survey-{survey.id}-results.xlsx",
                           "content": base64.b64encode(content).decode("ascii")},
             }, dedupe_key=delivery))
@@ -136,6 +177,8 @@ class SurveyMixin:
                  f"وضعیت: {'باز' if survey.open else 'بسته'} | مجموع رأی: {total}"]
         lines.extend(f"• {option}: {count} رأی ({count / total if total else 0:.1%})" for option, count in counts)
         rows = [[("خروجی اکسل با نمودار", f"sa:export:{survey.id}")], [("بازگشت", "sa:list:0")]]
+        if not survey.options and total:
+            rows.insert(0, [("مشاهدهٔ پاسخ‌های متنی", f"sa:reply:{survey.id}:0")])
         if survey.open:
             rows.insert(0, [("بستن دریافت رأی", f"sa:close:{survey.id}")])
         session.add(Outbox(method="sendMessage", payload={"chat_id": chat_id, "text": "\n".join(lines),
@@ -152,27 +195,34 @@ class SurveyMixin:
             if not 1 <= len(text) <= 500 or INVALID_XLSX_TEXT.search(text):
                 self.say(session, chat_id, "سؤال باید بین ۱ تا ۵۰۰ نویسهٔ معتبر باشد.")
                 return
-            self.set_state(state, mode="survey_options", question=text, **fields)
-            self.say(session, chat_id, "۲ تا ۸ گزینهٔ متفاوت بفرستید؛ هر گزینه در یک خط (حداکثر ۷۰ نویسه).")
+            nonce = secrets.token_hex(8)
+            self.set_state(state, mode="survey_type", question=text, nonce=nonce, **fields)
+            self.education_say(session, chat_id, "نوع پاسخ را انتخاب کنید.", [
+                [("گزینه‌ای", f"sa:type:choice:{nonce}"), ("متن آزاد", f"sa:type:text:{nonce}")],
+            ])
         elif data["mode"] == "survey_options":
             options = [line.strip() for line in text.splitlines() if line.strip()]
             if not (2 <= len(options) <= 8 and len({option.casefold() for option in options}) == len(options)
                     and all(len(option) <= 70 and not INVALID_XLSX_TEXT.search(option) for option in options)):
                 self.say(session, chat_id, "۲ تا ۸ گزینهٔ متفاوت و معتبر وارد کنید؛ هر گزینه حداکثر ۷۰ نویسه.")
                 return
-            classroom = session.get(Classroom, fields["classroom_id"]) if fields["classroom_id"] is not None else None
-            if fields["classroom_id"] is not None and classroom is None:
-                self.set_state(state)
-                self.say(session, chat_id, "کلاس در دسترس نیست؛ نظرسنجی را از نو ایجاد کنید.")
-                return
-            nonce = secrets.token_hex(8)
-            self.set_state(state, mode="survey_confirm", question=data["question"], options=options, nonce=nonce, **fields)
-            summary = "\n".join([data["question"], *[f"• {option}" for option in options]])
-            self.education_say(session, chat_id, f"پیش‌نمایش | {AUDIENCES[fields['audience']]} | "
-                               f"{classroom.title if classroom else 'همهٔ کلاس‌ها'}\n{summary}\nمنتشر شود؟",
-                               [[("انتشار", f"sa:publish:{nonce}"), ("لغو", f"sa:cancel:{nonce}")]])
+            self.survey_preview(session, chat_id, state, data, options)
         else:
             self.say(session, chat_id, "از دکمهٔ انتشار یا لغو استفاده کنید.")
+
+    def survey_preview(self, session, chat_id, state, data, options):
+        fields = {key: data[key] for key in ("audience", "classroom_id")}
+        classroom = session.get(Classroom, fields["classroom_id"]) if fields["classroom_id"] is not None else None
+        if fields["classroom_id"] is not None and classroom is None:
+            self.set_state(state)
+            self.say(session, chat_id, "کلاس در دسترس نیست؛ نظرسنجی را از نو ایجاد کنید.")
+            return
+        nonce = secrets.token_hex(8)
+        self.set_state(state, mode="survey_confirm", question=data["question"], options=options, nonce=nonce, **fields)
+        summary = "\n".join([data["question"], *([f"• {option}" for option in options] or ["پاسخ: متن آزاد"])])
+        self.education_say(session, chat_id, f"پیش‌نمایش | {AUDIENCES[fields['audience']]} | "
+                           f"{classroom.title if classroom else 'همهٔ کلاس‌ها'}\n{summary}\nمنتشر شود؟",
+                           [[("انتشار", f"sa:publish:{nonce}"), ("لغو", f"sa:cancel:{nonce}")]])
 
     def survey_publish(self, session, chat_id, user_id, state):
         data = state.data
@@ -194,7 +244,7 @@ class SurveyMixin:
         self.audit(session, user_id, "survey_published", survey_id=survey.id)
         self.education_say(session, chat_id, "نظرسنجی منتشر شد.", [[("مدیریت نظرسنجی", f"sa:view:{survey.id}")]])
 
-    def survey_participant(self, session, chat_id, user_id, action, args):
+    def survey_participant(self, session, chat_id, user_id, state, action, args):
         if action == "list" and (values := identifiers(args, ID_MAX)) is not None:
             page = values[0]
             if attendance_only(session, user_id):
@@ -225,12 +275,32 @@ class SurveyMixin:
         if survey is None or not survey.open or not survey_eligible(session, survey, user_id, chat_id):
             self.say(session, chat_id, "این نظرسنجی بسته است یا برای حساب شما در دسترس نیست.")
             return
-        if session.get(SurveyVote, (survey.id, user_id)) is not None:
+        entry = SurveyVote if survey.options else SurveyTextReply
+        if session.get(entry, (survey.id, user_id)) is not None:
             self.say(session, chat_id, "رأی شما قبلاً ثبت شده است.")
             return
         if action == "open":
-            self.education_say(session, chat_id, f"{survey.question}\nهر حساب فقط یک بار می‌تواند رأی بدهد.",
-                               [[(option, f"sv:vote:{survey.id}:{index}")] for index, option in enumerate(survey.options)])
-        elif values[1] < len(survey.options):
+            if survey.options:
+                self.education_say(session, chat_id, f"{survey.question}\nهر حساب فقط یک بار می‌تواند رأی بدهد.",
+                                   [[(option, f"sv:vote:{survey.id}:{index}")] for index, option in enumerate(survey.options)])
+            else:
+                self.set_state(state, mode="survey_response", survey_id=survey.id)
+                self.say(session, chat_id, f"{survey.question}\nپاسخ خود را در یک پیام بفرستید (حداکثر ۱۰۰۰ نویسه). برای انصراف «لغو» بفرستید.")
+        elif survey.options and values[1] < len(survey.options):
             session.add(SurveyVote(survey_id=survey.id, voter_id=user_id, choice=values[1]))
-            self.say(session, chat_id, "رأی شما ثبت شد. ممنون از مشارکتتان.")
+            self.say(session, chat_id, SURVEY_THANKS)
+
+    def survey_text_response(self, session, chat_id, user_id, state, text):
+        survey = session.get(Survey, state.data["survey_id"])
+        if not survey or not survey.open or survey.options or not survey_eligible(session, survey, user_id, chat_id):
+            self.set_state(state)
+            self.say(session, chat_id, "این نظرسنجی بسته است یا برای حساب شما در دسترس نیست.")
+        elif session.get(SurveyTextReply, (survey.id, user_id)) is not None:
+            self.set_state(state)
+            self.say(session, chat_id, "پاسخ شما قبلاً ثبت شده است.")
+        elif not 1 <= len(text) <= 1000 or INVALID_XLSX_TEXT.search(text):
+            self.say(session, chat_id, "پاسخ باید بین ۱ تا ۱۰۰۰ نویسه باشد.")
+        else:
+            session.add(SurveyTextReply(survey_id=survey.id, voter_id=user_id, body=text))
+            self.set_state(state)
+            self.say(session, chat_id, SURVEY_THANKS)

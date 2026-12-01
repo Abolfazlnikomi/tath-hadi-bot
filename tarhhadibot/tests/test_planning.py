@@ -12,7 +12,7 @@ from schoolbot.excel import ExcelError
 from schoolbot.models import Classroom, Enrollment, Outbox, Student
 from schoolbot.planning import PLAN_BUTTON
 from schoolbot.planning_excel import PLAN_SHEET, calendar_rows, plan_book, read_plan, save_book
-from schoolbot.planning_models import ClassPlan, Survey, SurveyVote
+from schoolbot.planning_models import ClassPlan, Survey, SurveyTextReply, SurveyVote
 from schoolbot.runtime import Runner
 from schoolbot.surveys import SURVEY_ADMIN_BUTTON, SURVEY_BUTTON, valid_survey_delivery
 from schoolbot.test_meetings import FakeAPI
@@ -92,6 +92,46 @@ class PlanningTests(unittest.TestCase):
         with self.assertRaisesRegex(ExcelError, "ترتیب"):
             read_plan(save_book(book), self.first, 1403)
 
+    def test_batch_all_and_selected(self):
+        for all_rooms, year in ((True, 1403), (False, 1404)):
+            self.send(self.admin, callback="gp:batch")
+            buttons = self.last(self.admin).payload["reply_markup"]["inline_keyboard"]
+            if not all_rooms:
+                self.send(self.admin, callback=buttons[0][0]["callback_data"])
+                buttons = self.last(self.admin).payload["reply_markup"]["inline_keyboard"]
+            self.send(self.admin, callback=buttons[-2][0 if all_rooms else 1]["callback_data"])
+            self.send(self.admin, text=str(year))
+            book = self.document(self.admin)
+            self.filled(book)
+            self.api.content = save_book(book)
+            self.send(self.admin, document=True)
+            self.send(self.admin, callback=self.button(self.admin))
+            with self.runner.sessions() as session:
+                actual = set(session.scalars(select(ClassPlan.classroom_id).where(ClassPlan.year == year)))
+                self.assertEqual(actual, {self.first, self.second} if all_rooms else {self.first})
+
+    def test_text_survey_and_private_export(self):
+        self.send(self.admin, callback=f"sa:draft:students:{self.first}")
+        self.send(self.admin, text="پیشنهاد شما؟")
+        chosen = self.last(self.admin).payload["reply_markup"]["inline_keyboard"][0][1]["callback_data"]
+        self.send(self.admin, callback=chosen)
+        self.send(self.admin, callback=self.button(self.admin))
+        with self.runner.sessions() as session:
+            survey_id = session.scalars(select(Survey.id)).one()
+        self.send(101, callback=f"sv:open:{survey_id}")
+        self.send(101, text="=پاسخ متنی")
+        self.assertEqual(self.last(101).payload["text"], "با تشکر از همراهی شما")
+        self.send(101, callback=f"sv:open:{survey_id}")
+        self.assertIn("قبلاً", self.last(101).payload["text"])
+        self.send(102, callback=f"sa:reply:{survey_id}:0")
+        self.assertIn("فقط برای ادمین", self.last(102).payload["text"])
+        self.send(self.admin, callback=f"sa:export:{survey_id}")
+        book = self.document(self.admin)
+        self.assertEqual(book.active["B2"].value, "=پاسخ متنی")
+        self.assertEqual(book.active["B2"].data_type, "s")
+        with self.runner.sessions() as session:
+            self.assertEqual(session.scalars(select(SurveyTextReply.body)).one(), "=پاسخ متنی")
+
     def test_plan_end_to_end_and_revocation(self):
         self.send(self.admin, text=PLAN_BUTTON)
         self.send(self.admin, callback=f"gp:list:{self.first}:0")
@@ -134,6 +174,7 @@ class PlanningTests(unittest.TestCase):
         self.send(self.admin, callback="sa:scope:both:0")
         self.send(self.admin, callback=f"sa:draft:both:{self.first}")
         self.send(self.admin, text="کدام برنامه بهتر است؟")
+        self.send(self.admin, callback=self.button(self.admin))
         self.send(self.admin, text="پنج‌شنبه\n=جمعه")
         publish = self.button(self.admin)
         self.send(self.admin, callback=publish)

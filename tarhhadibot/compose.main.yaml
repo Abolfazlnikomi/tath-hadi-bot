@@ -1,8 +1,12 @@
 services:
   bot:
     build: .
+    volumes:
+      - bot_backup_keys:/home/bot/.schoolbot
     env_file: .env
     environment:
       DATABASE_TARGET: main
     restart: unless-stopped
     stop_grace_period: 60s
+volumes:
+  bot_backup_keys:
