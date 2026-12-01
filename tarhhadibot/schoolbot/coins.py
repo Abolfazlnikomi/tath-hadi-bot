@@ -28,6 +28,7 @@ TITLE_TRANSLATION = str.maketrans("يك", "یک")
 NEGATIVE_TITLE = "کسر سکه"
 EXCEL_TITLE = "ثبت گروهی اکسل"
 PERSONAL_EDIT = "ویرایش امتیاز شخصی دانش آموز"
+COIN_MEDIA_METHODS = {"photo": "sendPhoto", "sticker": "sendSticker", "animation": "sendAnimation"}
 SIGNED_AMOUNT = case((CoinAward.negative.is_(True), -CoinAward.amount), else_=CoinAward.amount)
 NET_AMOUNT = case((CoinAward.revoked.is_(True), 0), else_=SIGNED_AMOUNT)
 
@@ -149,7 +150,7 @@ class CoinsMixin:
             [("ویرایش بخش‌های منفی", "coins:managenegative:0")],
             [("🏫 ثبت امتیاز و گزارش کلاس‌ها", "coins:classes:0")],
             [(PERSONAL_EDIT, "coins:editclasses:0")],
-            [("🖼 تصویر یا استیکر سکه", "coins:media")],
+            [("🖼 عکس، استیکر یا گیف سکه", "coins:media")],
         ]))
 
     def coins_balance(self, session, chat_id, student_id):
@@ -165,8 +166,9 @@ class CoinsMixin:
                 stored_media = None
             if isinstance(stored_media, list) and len(stored_media) == 2:
                 kind, file_id = stored_media
-                if kind in ("photo", "sticker") and isinstance(file_id, str) and 1 <= len(file_id) <= 512:
-                    self.queue(session, "sendPhoto" if kind == "photo" else "sendSticker", {"chat_id": chat_id, kind: file_id})
+                if (isinstance(kind, str) and kind in COIN_MEDIA_METHODS
+                        and isinstance(file_id, str) and 1 <= len(file_id) <= 512):
+                    self.queue(session, COIN_MEDIA_METHODS[kind], {"chat_id": chat_id, kind: file_id})
         lines = ["🪙 کیف سکه‌های هادی", f"\n💰 موجودی: {total:,} سکه"]
         if recent:
             lines.append("\n📋 آخرین امتیازهای شما:")
@@ -209,13 +211,18 @@ class CoinsMixin:
                 if media:
                     session.delete(media)
             else:
-                photos = (message or {}).get("photo")
-                kind, item = ("photo", photos[-1]) if isinstance(photos, list) and photos else ("sticker", (message or {}).get("sticker"))
-                file_id = item.get("file_id") if isinstance(item, dict) else None
-                if not isinstance(file_id, str) or not 1 <= len(file_id) <= 512:
-                    self.say(session, chat_id, "عکس یا استیکر بفرستید؛ برای حذف «-» را بفرستید.")
+                incoming = message or {}
+                for kind in COIN_MEDIA_METHODS:
+                    item = incoming.get(kind)
+                    if kind == "photo" and isinstance(item, list) and item:
+                        item = item[-1]
+                    file_id = item.get("file_id") if isinstance(item, dict) else None
+                    if isinstance(file_id, str) and 1 <= len(file_id) <= 512:
+                        save_setting(session, "coin_media", json.dumps([kind, file_id]))
+                        break
+                else:
+                    self.say(session, chat_id, "عکس، استیکر یا گیف بفرستید؛ برای حذف رسانه «-» را بفرستید.")
                     return
-                save_setting(session, "coin_media", json.dumps([kind, file_id]))
             self.coins_menu(session, chat_id, state)
             return
         if mode == "coins_adjust":
@@ -324,7 +331,7 @@ class CoinsMixin:
             return
         if action == "media" and not args:
             self.set_state(state, mode="coins_media")
-            self.say(session, chat_id, "عکس یا استیکر دلخواه را بفرستید؛ برای حذف تصویر «-» را بفرستید.")
+            self.say(session, chat_id, "عکس، استیکر یا گیف دلخواه را بفرستید؛ برای حذف رسانه «-» را بفرستید.")
             return
         if action in ("new", "newnegative") and not args:
             negative = action == "newnegative"

@@ -1288,6 +1288,30 @@ class BotTests(unittest.TestCase):
         with self.sessions() as session:
             self.assertIsNone(session.scalar(select(CoinAward.id)))
 
+    def test_coin_wallet_sends_configured_gif_before_balance_and_can_remove_it(self):
+        self.login_student()
+        owner = self.config.admin_id
+        self.callback("coins:media")
+        self.assertIn("گیف", self.latest_text())
+        self.message(user=owner, animation={"file_id": ""})
+        self.assertIn("گیف بفرستید", self.latest_text())
+        self.message(user=owner, animation={"file_id": "test-gif"})
+        self.message(COINS_STUDENT_BUTTON)
+        while self.runner.deliver_one():
+            pass
+        wallet_calls = [(method, payload) for method, payload in self.api.calls if payload.get("chat_id") == 25]
+        self.assertEqual(wallet_calls[-2], ("sendAnimation", {"chat_id": 25, "animation": "test-gif"}))
+        self.assertIn("موجودی: 0 سکه", wallet_calls[-1][1]["text"])
+
+        self.callback("coins:media")
+        self.message("-", user=owner)
+        self.api.calls.clear()
+        self.message(COINS_STUDENT_BUTTON)
+        while self.runner.deliver_one():
+            pass
+        self.assertNotIn("sendAnimation", [method for method, _ in self.api.calls])
+        self.assertIn("موجودی: 0 سکه", self.api.calls[-1][1]["text"])
+
     def test_coin_wallet_still_works_with_invalid_optional_media(self):
         self.login_student()
         with self.sessions.begin() as session:
