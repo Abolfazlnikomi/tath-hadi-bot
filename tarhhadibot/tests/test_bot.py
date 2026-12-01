@@ -1150,6 +1150,7 @@ class BotTests(unittest.TestCase):
         sheet[f"C{student_row}"] = "۲"
         sheet[f"D{student_row}"] = 1
         sheet[f"E{student_row}"] = "پاسخ درست"
+        sheet[f"C{5 - student_row}"] = "۰۰۰"
         with BytesIO() as stream:
             book.save(stream)
             self.api.content = stream.getvalue()
@@ -1275,6 +1276,40 @@ class BotTests(unittest.TestCase):
         with self.sessions() as session:
             self.assertEqual(list(session.scalars(select(CoinAward.amount).order_by(CoinAward.id))), [15, 30])
             self.assertIsNone(session.scalar(select(Outbox.id).where(Outbox.dedupe_key.startswith("coins:"))))
+
+    def test_coin_preview_rejects_category_renamed_before_confirmation(self):
+        category_id = self.coin_category()
+        self.add_admin()
+        confirm = self.coin_preview(category_id)
+        self.callback(f"coins:rename:{category_id}", user=26)
+        self.message("مشارکت گروهی", user=26)
+        self.callback(confirm)
+        self.assertIn("نام بخش تغییر کرده است", self.latest_text())
+        with self.sessions() as session:
+            self.assertIsNone(session.scalar(select(CoinAward.id)))
+
+    def test_coin_wallet_still_works_with_invalid_optional_media(self):
+        self.login_student()
+        with self.sessions.begin() as session:
+            session.add(Setting(key="coin_media", value="{"))
+        self.message(COINS_STUDENT_BUTTON)
+        self.assertIn("موجودی: 0 سکه", self.latest_text())
+
+    def test_queued_coin_notice_uses_edited_amount_and_reason(self):
+        self.login_student()
+        self.callback(self.coin_preview(self.coin_category()))
+        with self.sessions() as session:
+            award_id = session.scalars(select(CoinAward.id)).one()
+        self.callback(f"coins:editaward:{self.class_id}:{award_id}")
+        self.message("۲۵\nتوضیح اصلاح‌شده", user=self.config.admin_id)
+        self.callback(f"coins:confirmadjust:{self.current_nonce()}")
+        while self.runner.deliver_one():
+            pass
+        notices = [payload["text"] for method, payload in self.api.calls if method == "sendMessage"
+                   and payload["chat_id"] == 25 and "برای شما" in payload["text"]]
+        self.assertEqual(len(notices), 1)
+        self.assertIn("برای شما 25 سکه", notices[0])
+        self.assertIn("توضیح اصلاح‌شده", notices[0])
 
     def test_coins_report_is_class_scoped_and_safe_for_excel(self):
         category_id = self.coin_category()

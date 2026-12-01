@@ -109,6 +109,8 @@ def workbook(kind, rows=(), classroom_id=None, session_date=None, *, coin_catego
         values = [str(value) if value is not None else "" for value in row]
         if kind in ("discounts", "discount_report") and any(INVALID_XLSX_TEXT.search(value) for value in values):
             raise ExcelError(f"ردیف {index} (کد ملی {values[0]}): دادهٔ قبلی کاراکتر ناسازگار با اکسل دارد.")
+        if kind == "coin_awards":
+            values = [INVALID_XLSX_TEXT.sub("", value) for value in values]
         sheet.append(values)
     for row in sheet.iter_rows(min_row=2):
         for cell in row:
@@ -216,11 +218,12 @@ def parse(content, kind, classroom_id, max_rows=10000, *, coin_categories=()):
                     reason = discount_text(cells[len(expected) - 1].value)
                     awards = []
                     for (category_id, title, amount), count in zip(coin_categories, values[2:-1]):
-                        if count in ("", "0"):
+                        if not count:
                             continue
-                        if not fullmatch(r"[0-9]{1,6}", count) or not 1 <= int(count) <= MAX_COINS_PER_AWARD // amount:
+                        if not fullmatch(r"[0-9]{1,6}", count) or int(count) > MAX_COINS_PER_AWARD // amount:
                             raise ExcelError(f"«{title}»: تعداد باید عدد صحیح مثبت باشد و مجموع از {MAX_COINS_PER_AWARD:,} سکه بیشتر نشود.")
-                        awards.append({"category_id": category_id, "amount": amount * int(count)})
+                        if count_value := int(count):
+                            awards.append({"category_id": category_id, "amount": amount * count_value})
                     if not awards and not reason:
                         continue
                     if not awards:
@@ -233,8 +236,8 @@ def parse(content, kind, classroom_id, max_rows=10000, *, coin_categories=()):
                 elif kind == "students":
                     name, code = values[:2]
                     code = national_id(code)
-                    if not name or len(name) > 200:
-                        raise ExcelError("نام الزامی و حداکثر ۲۰۰ کاراکتر است.")
+                    if not name or len(name) > 200 or INVALID_XLSX_TEXT.search(name):
+                        raise ExcelError("نام الزامی، حداکثر ۲۰۰ کاراکتر و بدون کاراکتر نامعتبر است.")
                     if any(values[len(headers):]):
                         raise ExcelError("داده‌ای در ستون بدون عنوان وجود دارد.")
                     record = {"national_id": code, "name": name}

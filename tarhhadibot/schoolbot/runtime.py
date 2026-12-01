@@ -10,7 +10,7 @@ from sqlalchemy.orm import sessionmaker
 from .api import BaleAPI, BaleError
 from .backups import BACKUP_METHOD, BackupError, backup_document, schedule_backup_reminders, valid_backup_delivery
 from .bot import Bot
-from .coins import coin_delivery_payload, valid_coin_delivery
+from .coins import coin_delivery_payload
 from .config import Config
 from .consultation_models import migrate_consultation_bookings
 from .consultations import valid_consultation_delivery, valid_consultation_notice
@@ -190,13 +190,14 @@ class Runner:
                     session, int(student_id), int(user_id), message.payload,
                 ) if enabled(session, "discounts") else []
             parent_stage = parent_delivery_stage(session, message, utcnow()) if key.startswith("pm:") else None
+            coin_notice = coin_delivery_payload(session, message) if key.startswith("coins:") else None
             if ((discount_records is not None and not discount_records)
                     or (key.startswith("pm:") and parent_stage is None)
                     or (key.startswith("discount_export:") and not (
                         is_admin(session, int(key.split(":")[1]), self.config.admin_id)
                         and enabled(session, "discounts") and enabled(session, "excel")))
                     or (key.startswith("meeting:") and not valid_delivery(session, message, utcnow()))
-                    or (key.startswith("coins:") and not valid_coin_delivery(session, message))
+                    or (key.startswith("coins:") and coin_notice is None)
                     or (key.startswith("sr:") and not valid_reminder_delivery(session, message, utcnow(), self.config.admin_id))
                     or (key.startswith(("surveyadmin:", "surveynotice:"))
                         and not valid_survey_delivery(session, message, self.config.admin_id))
@@ -216,9 +217,7 @@ class Runner:
                 if message.method == BACKUP_METHOD:
                     self.api.call("sendDocument", backup_document(session, self.config, message.payload["chat_id"]))
                 else:
-                    payload = message.payload
-                    if key.startswith("coins:"):
-                        payload = coin_delivery_payload(payload)
+                    payload = coin_notice if coin_notice is not None else message.payload
                     if discount_records:
                         payload = dict(payload)
                         payload.pop("_discount_records")

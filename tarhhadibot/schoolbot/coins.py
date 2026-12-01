@@ -9,7 +9,6 @@ from zoneinfo import ZoneInfo
 import jdatetime
 from openpyxl import Workbook
 from openpyxl.cell import WriteOnlyCell
-from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
 from openpyxl.styles import Font, PatternFill
 from openpyxl.utils import get_column_letter
 from sqlalchemy import and_, case, func, or_, select
@@ -72,7 +71,7 @@ def _append(sheet, values, fill=None):
     cells = []
     for value in values:
         if isinstance(value, str):
-            cell = WriteOnlyCell(sheet, value=ILLEGAL_CHARACTERS_RE.sub("", value))
+            cell = WriteOnlyCell(sheet, value=excel.INVALID_XLSX_TEXT.sub("", value))
             cell.data_type = "s"
             cell.number_format = "@"
         else:
@@ -111,21 +110,33 @@ def coin_report(session, classroom_id):
     return result.getvalue()
 
 
-def valid_coin_delivery(session, message):
-    _, award_id, recipient_id = message.dedupe_key.split(":")
-    award = session.get(CoinAward, int(award_id))
-    student = session.get(Student, award.student_id) if award else None
-    return (enabled(session, "coins") and student is not None and not award.revoked
-            and student.active and student.bale_user_id == int(recipient_id)
-            and student.chat_id == message.payload.get("chat_id"))
+def _coin_notice_payload(classroom, student, award):
+    return {
+        "chat_id": student.chat_id,
+        "text": (f"➖ {award.amount:,} سکه از موجودی شما کسر شد.\n" if award.negative else
+                 f"🪙 برای شما {award.amount:,} سکهٔ هادی ثبت شد.\n")
+                + f"بخش: {public_coin_title(award.category_title)}\nکلاس: {classroom.title}\n"
+                + (f"توضیح: {award.reason}\n" if award.reason else "")
+                + "موجودی را در «سکه هادی» ببینید.",
+    }
 
 
-def coin_delivery_payload(payload):
-    legacy_label = f"\nبخش: {EXCEL_TITLE}\n"
-    text = payload.get("text", "")
-    if legacy_label in text:
-        return {**payload, "text": text.replace(legacy_label, "\nبخش: امتیاز کلاسی\n", 1)}
-    return payload
+def coin_delivery_payload(session, message):
+    parts = (message.dedupe_key or "").split(":")
+    if len(parts) != 3 or not all(re.fullmatch(r"[0-9]{1,19}", value) for value in parts[1:]):
+        return None
+    award_id, recipient_id = map(int, parts[1:])
+    if not 0 < award_id <= 2147483647 or not enabled(session, "coins"):
+        return None
+    award = session.get(CoinAward, award_id)
+    if award is None or award.revoked:
+        return None
+    student = session.get(Student, award.student_id)
+    if (student is None or not student.active or student.bale_user_id != recipient_id
+            or student.chat_id is None or student.chat_id != message.payload.get("chat_id")):
+        return None
+    classroom = session.get(Classroom, award.classroom_id)
+    return _coin_notice_payload(classroom, student, award) if classroom is not None else None
 
 
 class CoinsMixin:
@@ -148,8 +159,14 @@ class CoinsMixin:
         ).order_by(CoinAward.id.desc()).limit(10)).all()
         media = session.get(Setting, "coin_media")
         if media:
-            kind, file_id = json.loads(media.value)
-            self.queue(session, "sendPhoto" if kind == "photo" else "sendSticker", {"chat_id": chat_id, kind: file_id})
+            try:
+                stored_media = json.loads(media.value)
+            except ValueError:
+                stored_media = None
+            if isinstance(stored_media, list) and len(stored_media) == 2:
+                kind, file_id = stored_media
+                if kind in ("photo", "sticker") and isinstance(file_id, str) and 1 <= len(file_id) <= 512:
+                    self.queue(session, "sendPhoto" if kind == "photo" else "sendSticker", {"chat_id": chat_id, kind: file_id})
         lines = ["🪙 کیف سکه‌های هادی", f"\n💰 موجودی: {total:,} سکه"]
         if recent:
             lines.append("\n📋 آخرین امتیازهای شما:")
@@ -514,7 +531,7 @@ class CoinsMixin:
                     return
                 self.coin_award_preview(session, chat_id, state, {
                     "classroom_id": classroom.id, "student_id": student.id, "category_id": category.id,
-                    "amount": category.amount, "negative": category.negative,
+                    "category_title": category.title, "amount": category.amount, "negative": category.negative,
                 })
 
     def coins_batch_students(self, session, classroom_id, rows):
@@ -611,12 +628,11 @@ class CoinsMixin:
             self.set_state(state)
             self.say(session, chat_id, "دانش‌آموز دیگر عضو فعال کلاس نیست.")
             return
-        category = session.get(CoinCategory, pending["category_id"]) if pending["category_id"] is not None else None
         nonce = secrets.token_hex(8)
         self.set_state(state, **{**pending, "mode": "coins_confirm", "nonce": nonce})
         reason = pending.get("reason")
         self.say(session, chat_id, f"{'کسر' if pending['negative'] else 'ثبت'} {pending['amount']:,} سکه برای «{student.full_name}» تأیید شود؟"
-                 f"\nکلاس: {classroom.title}\nبخش: {category.title if category else NEGATIVE_TITLE}"
+                 f"\nکلاس: {classroom.title}\nبخش: {pending.get('category_title') or NEGATIVE_TITLE}"
                  + (f"\nتوضیح: {reason}" if reason else "\nدر صورت نیاز، قبل از تأیید توضیح را بفرستید."
                     if pending["negative"] else ""),
                  _keyboard([[("✅ تأیید ثبت", f"coins:confirm:{nonce}"), ("لغو", f"coins:class:{classroom.id}")]]))
@@ -731,12 +747,15 @@ class CoinsMixin:
         if category_id is not None and (category is None or category.amount != pending["amount"] or category.negative != negative):
             self.say(session, chat_id, "ارزش بخش تغییر کرده است. ثبت امتیاز را دوباره شروع کنید.")
             return
+        if category is not None and category.title != pending.get("category_title"):
+            self.say(session, chat_id, "نام بخش تغییر کرده است یا پیش‌نمایش قدیمی است. ثبت امتیاز را دوباره شروع کنید.")
+            return
         if category_id is None:
             if not negative:
                 return
             category = session.scalar(select(CoinCategory).where(CoinCategory.title == NEGATIVE_TITLE))
             if category is None:
-                category = CoinCategory(title=NEGATIVE_TITLE, amount=1)
+                category = CoinCategory(title=NEGATIVE_TITLE, amount=1, negative=True)
                 session.add(category)
                 session.flush()
         award = CoinAward(classroom_id=classroom.id, student_id=student.id, category_id=category.id,
@@ -753,13 +772,6 @@ class CoinsMixin:
     def coin_award_notice(self, session, classroom, student, award):
         linked = student.chat_id is not None and student.bale_user_id is not None
         if linked:
-            session.add(Outbox(method="sendMessage", dedupe_key=f"coins:{award.id}:{student.bale_user_id}", payload={
-                "chat_id": student.chat_id,
-                "text": (f"➖ {award.amount:,} سکه از موجودی شما کسر شد.\n" if award.negative else
-                         f"🪙 برای شما {award.amount:,} سکهٔ هادی ثبت شد.\n")
-                        +
-                        f"بخش: {public_coin_title(award.category_title)}\nکلاس: {classroom.title}\n"
-                        + (f"توضیح: {award.reason}\n" if award.reason else "")
-                        + "موجودی را در «سکه هادی» ببینید.",
-            }))
+            session.add(Outbox(method="sendMessage", dedupe_key=f"coins:{award.id}:{student.bale_user_id}",
+                               payload=_coin_notice_payload(classroom, student, award)))
         return linked
