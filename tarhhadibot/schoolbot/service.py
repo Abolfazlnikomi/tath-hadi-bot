@@ -129,7 +129,7 @@ def purge_student(session, student):
     session.execute(update(Outbox).where(
         Outbox.method == "sendDocument", Outbox.status.in_(("pending", "failed")),
         or_(*(filename.startswith(prefix) for prefix in (
-            "students-", "attendance-", "discounts-", "coins-", "absence_requests_",
+            "students-", "student-removal-", "attendance-", "discounts-", "coins-", "absence_requests_",
             "meeting-", "parent-meeting-", "consultation-", "observations-", "weekly-absences-", "late-attendance-",
         ))),
     ).values(status="expired", payload={}))

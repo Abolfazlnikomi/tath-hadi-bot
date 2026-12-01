@@ -1789,6 +1789,98 @@ class BotTests(unittest.TestCase):
         self.message("/start")
         self.assertIn(MY_CLASSES_BUTTON, self.button_texts(self.last_payload_for(25)))
 
+    def test_student_removal_excel_applies_mixed_choices_only_after_confirmation(self):
+        owner = self.config.admin_id
+        with self.sessions.begin() as session:
+            keep = Student(national_id="0012345679", full_name="بدون تغییر", phone="")
+            disable = Student(national_id="0012345680", full_name="حفظ سوابق", phone="")
+            other_class = Classroom(title="کلاس دوم")
+            session.add_all([keep, disable, other_class])
+            session.flush()
+            keep_id, disable_id, other_class_id = keep.id, disable.id, other_class.id
+            session.add_all([
+                Enrollment(student_id=keep_id, classroom_id=self.class_id),
+                Enrollment(student_id=disable_id, classroom_id=self.class_id),
+                Enrollment(student_id=self.student_id, classroom_id=other_class_id),
+                Discount(student_id=self.student_id, classroom_id=other_class_id, code="PERMANENT"),
+                Discount(student_id=disable_id, classroom_id=self.class_id, code="RETAINED"),
+            ])
+        action = f"remove_excel:{self.class_id}"
+        self.callback(action, user=41)
+        self.assertIn("مجاز نیست", self.latest_text())
+        self.callback(f"class:{self.class_id}")
+        self.assertIn("حذف دانش‌آموز با اکسل", self.button_texts(self.last_payload_for(owner)))
+        self.callback(action)
+        with self.sessions() as session:
+            files = list(session.scalars(select(Outbox).where(Outbox.method == "sendDocument")))
+            self.assertEqual(len(files), 1)
+            export_id = files[0].id
+            book = load_workbook(BytesIO(base64.b64decode(files[0].payload["_file"]["content"])))
+        sheet = book["داده‌ها"]
+        self.assertEqual([cell.value for cell in sheet[1]], excel.HEADERS["student_removal"])
+        self.assertEqual({row[0].value for row in sheet.iter_rows(min_row=2)},
+                         {"0012345678", "0012345679", "0012345680"})
+        for code, _, status, permanent in sheet.iter_rows(min_row=2):
+            self.assertEqual(status.value, "حفظ")
+            if code.value != "0012345679":
+                status.value = "حذف"
+                permanent.value = "بله" if code.value == "0012345678" else "خیر"
+        content = BytesIO()
+        book.save(content)
+        book.close()
+        self.api.content = content.getvalue()
+        self.message(user=owner, document={"file_id": "removal"})
+        self.assertIn("قابل بازگشت نیست", self.latest_text())
+        with self.sessions() as session:
+            self.assertIsNotNone(session.get(Student, self.student_id))
+            self.assertTrue(session.get(Student, disable_id).active)
+        nonce = self.current_nonce()
+        self.callback("confirm:" + nonce, user=41)
+        self.callback("cancel")
+        self.callback("confirm:" + nonce)
+        self.assertIn("منقضی", self.latest_text())
+        self.callback(action)
+        self.message(user=owner, document={"file_id": "removal"})
+        self.callback("confirm:" + self.current_nonce())
+        self.assertIn("حذف دائمی: 1 نفر | قطع دسترسی با حفظ سوابق: 1 نفر", self.latest_text())
+        with self.sessions() as session:
+            self.assertIsNone(session.get(Student, self.student_id))
+            self.assertIsNone(session.get(Enrollment, (other_class_id, self.student_id)))
+            self.assertIsNone(session.scalar(select(Discount).where(Discount.code == "PERMANENT")))
+            self.assertFalse(session.get(Student, disable_id).active)
+            self.assertIsNotNone(session.get(Enrollment, (self.class_id, disable_id)))
+            self.assertIsNotNone(session.scalar(select(Discount).where(Discount.code == "RETAINED")))
+            self.assertTrue(session.get(Student, keep_id).active)
+            self.assertEqual(session.get(Outbox, export_id).status, "expired")
+
+    def test_student_removal_excel_rejects_invalid_files_and_stale_memberships(self):
+        owner = self.config.admin_id
+        action = f"remove_excel:{self.class_id}"
+        row = ("0012345678", "دانش آموز", "حذف", "بله")
+        self.callback(action)
+        for rows, classroom_id, expected in (
+            ([row], self.class_id + 1, "کلاس یا عملیات"),
+            ([(*row[:3], "")], self.class_id, "بله» یا «خیر"),
+            ([(*row[:2], "حفظ", "")], self.class_id, "انتخاب نشده"),
+            ([row, row], self.class_id, "تکراری"),
+            ([row, ("0012345699", "دانش‌آموز دیگر", "حذف", "خیر")], self.class_id, "فهرست فعلی کلاس"),
+        ):
+            with self.subTest(expected=expected):
+                self.api.content = excel.workbook("student_removal", rows, classroom_id)
+                self.message(user=owner, document={"file_id": "removal"})
+                self.assertIn(expected, self.latest_text())
+                with self.sessions() as session:
+                    self.assertTrue(session.get(Student, self.student_id).active)
+                    self.assertEqual(session.get(Conversation, owner).data["mode"], "upload_student_removal")
+        self.api.content = excel.workbook("student_removal", [row], self.class_id)
+        self.message(user=owner, document={"file_id": "removal"})
+        with self.sessions.begin() as session:
+            session.delete(session.get(Enrollment, (self.class_id, self.student_id)))
+        self.callback("confirm:" + self.current_nonce())
+        self.assertIn("هیچ حذفی انجام نشد", self.latest_text())
+        with self.sessions() as session:
+            self.assertTrue(session.get(Student, self.student_id).active)
+
     def test_only_admin_can_permanently_delete_student_and_related_records(self):
         if self.engine.dialect.name == "sqlite":
             with self.engine.begin() as connection:

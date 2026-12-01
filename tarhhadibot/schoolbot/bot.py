@@ -861,6 +861,7 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
             [("🎓 پنل آموزشی کلاس", f"ed:class:{identifier}")],
             [("ارسال پیام به کلاس", f"broadcast:{identifier}")],
             [("قطع دسترسی دانش‌آموز (حفظ سوابق)", f"remove:{identifier}")],
+            [("حذف دانش‌آموز با اکسل", f"remove_excel:{identifier}")],
         ]
         rows = [[(btn_title, data) for btn_title, data in row
                  if all(enabled(session, feature) for feature in callback_features(data))] for row in rows]
@@ -1095,6 +1096,8 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
             self.audit(session, user_id, "update_contacts")
             self.set_state(state)
             self.say(session, chat_id, "راه‌های ارتباطی به‌روز شد.")
+        elif mode == "upload_student_removal":
+            self.preview_student_removal(session, chat_id, state, message.get("document"))
         elif mode == "upload":
             document = message.get("document")
             if not isinstance(document, dict) or not document:
@@ -1338,6 +1341,8 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
                            recipients=len(targets))
                 self.say(session, chat_id,
                          f"پیام برای {len(targets)} نفر در صف قرار گرفت. نتیجه از «وضعیت ارسال‌ها» قابل مشاهده است.")
+            elif mode == "confirm_student_removal":
+                self.apply_student_removal(session, chat_id, user_id, state.data)
             elif mode == "confirm_remove":
                 enrollment = session.get(Enrollment, (state.data["classroom_id"], state.data["student_id"]))
                 student = session.get(Student, state.data["student_id"])
@@ -1424,6 +1429,8 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
             elif action == "class":
                 self.set_state(state)
                 self.class_menu(session, chat_id, classroom)
+            elif action == "remove_excel":
+                self.export_student_removal(session, chat_id, state, classroom)
             elif action in ("edit_instructor", "edit_schedule", "edit_location"):
                 self.set_state(state, mode=action, classroom_id=identifier)
                 prompts = {
@@ -1457,6 +1464,89 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
                 self.say(session, chat_id, f"فایل xlsx تکمیل‌شده {scope} را ارسال کنید؛ سپس خلاصه و تأیید نمایش داده می‌شود.")
             else:
                 self.export(session, chat_id, kind, classroom_id, action == "template", user_id=user_id)
+
+    def export_student_removal(self, session, chat_id, state, classroom):
+        roster = members(session, classroom.id, include_inactive=True)
+        if not roster:
+            self.set_state(state)
+            self.say(session, chat_id, "این کلاس دانش‌آموزی ندارد.")
+            return
+        rows = [(student.national_id, student.full_name, "حفظ", "") for student in roster]
+        content = excel.workbook("student_removal", rows, classroom.id)
+        self.set_state(state, mode="upload_student_removal", classroom_id=classroom.id)
+        self.queue(session, "sendDocument", {
+            "chat_id": chat_id,
+            "caption": (
+                f"حذف دانش‌آموز با اکسل | {classroom.title}\n"
+                "برای افراد موردنظر «وضعیت» را «حذف» کنید و در «حذف دائمی؟» «بله» یا «خیر» بگذارید.\n"
+                "بله: پاک شدن پرونده و سوابق اختصاصی از همهٔ کلاس‌ها؛ خیر: قطع دسترسی به بات با حفظ سوابق.\n"
+                "ستون‌های دیگر و شیت مخفی را تغییر ندهید. فایل را همین‌جا بفرستید و خلاصه را تأیید کنید."
+            ),
+            "_file": {"name": f"student-removal-{classroom.id}.xlsx",
+                      "content": base64.b64encode(content).decode("ascii")},
+        })
+
+    def preview_student_removal(self, session, chat_id, state, document):
+        if not isinstance(document, dict) or not document:
+            self.say(session, chat_id, "فایل xlsx تکمیل‌شدهٔ حذف دانش‌آموز را بفرستید.")
+            return
+        classroom_id = state.data["classroom_id"]
+        classroom = session.get(Classroom, classroom_id)
+        if classroom is None:
+            self.set_state(state)
+            self.say(session, chat_id, "کلاس یافت نشد.")
+            return
+        try:
+            parsed = excel.parse(self.api.download(document), "student_removal", classroom_id,
+                                 self.config.max_excel_rows)
+            roster = {student.national_id: student for student in members(session, classroom_id, include_inactive=True)}
+            targets = []
+            for row in parsed["rows"]:
+                student = roster.get(row["national_id"])
+                if student is None or row["name"] != excel.normalize(excel.INVALID_XLSX_TEXT.sub("", student.full_name)):
+                    raise excel.ExcelError(f"ردیف {row['row_number']}: نام و کد ملی با فهرست فعلی کلاس مطابقت ندارد.")
+                targets.append({"student_id": student.id, "national_id": student.national_id,
+                                "permanent": row["permanent"]})
+        except BaleError as error:
+            if error.code not in (400, 403, 404):
+                raise
+            self.say(session, chat_id, "دانلود فایل از بله انجام نشد؛ فایل را مجدداً ارسال کنید.")
+            return
+        except ValueError as error:
+            self.say(session, chat_id, f"فایل پذیرفته نشد: {error}")
+            return
+        nonce = secrets.token_hex(8)
+        self.set_state(state, mode="confirm_student_removal", classroom_id=classroom_id, targets=targets, nonce=nonce)
+        permanent = sum(target["permanent"] for target in targets)
+        prompt = (
+            f"پیش‌نمایش حذف از فهرست کلاس «{classroom.title}»\n"
+            f"حذف دائمی پرونده و سوابق از همهٔ کلاس‌ها: {permanent}\n"
+            f"قطع دسترسی به بات با حفظ سوابق: {len(targets) - permanent}"
+        )
+        if permanent:
+            prompt += "\nحذف دائمی قابل بازگشت نیست."
+        self.say(session, chat_id, prompt,
+                 inline([[("تأیید نهایی حذف", f"confirm:{nonce}"), ("لغو", "cancel")]]))
+
+    def apply_student_removal(self, session, chat_id, user_id, data):
+        classroom_id, targets = data["classroom_id"], data["targets"]
+        roster = {student.id: student for student in members(session, classroom_id, include_inactive=True)}
+        if any(target["student_id"] not in roster or
+               roster[target["student_id"]].national_id != target["national_id"] for target in targets):
+            self.say(session, chat_id, "فهرست کلاس تغییر کرده است. هیچ حذفی انجام نشد؛ فایل تازه بگیرید.")
+            return
+        permanent = 0
+        for target in targets:
+            student = roster[target["student_id"]]
+            if target["permanent"]:
+                purge_student(session, student)
+                permanent += 1
+            else:
+                revoke_student_access(session, student)
+        deactivated = len(targets) - permanent
+        self.audit(session, user_id, "remove_students_excel", classroom_id=classroom_id,
+                   permanent=permanent, deactivated=deactivated)
+        self.say(session, chat_id, f"حذف دائمی: {permanent} نفر | قطع دسترسی با حفظ سوابق: {deactivated} نفر.")
 
     def discount_callback(self, session, chat_id, state, action, args):
         size = 2 if action in ("discount_roster", "discount_student") else 1

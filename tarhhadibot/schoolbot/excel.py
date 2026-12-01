@@ -9,6 +9,7 @@ import jdatetime
 from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
+from openpyxl.worksheet.datavalidation import DataValidation
 from zoneinfo import ZoneInfo
 
 from .models import MAX_COINS_PER_AWARD
@@ -16,6 +17,7 @@ from .models import MAX_COINS_PER_AWARD
 
 HEADERS = {
     "students": ["نام و نام خانوادگی", "کد ملی", "شماره تماس", "شماره تماس پدر", "شماره تماس مادر", "پایه", "مدرسه"],
+    "student_removal": ["کد ملی", "نام و نام خانوادگی", "وضعیت", "حذف دائمی؟"],
     "mentors": ["نام و نام خانوادگی", "کد ملی", "شماره تماس"],
     "mentor_codes": ["نام و نام خانوادگی", "کد ملی", "شماره تماس", "کد فعال‌سازی"],
     "attendance": ["کد ملی", "نام و نام خانوادگی", "وضعیت (حاضر / غایب)", "مدت تأخیر (ساعت:دقیقه:ثانیه)"],
@@ -111,6 +113,8 @@ def workbook(kind, rows=(), classroom_id=None, session_date=None, *, coin_catego
             raise ExcelError(f"ردیف {index} (کد ملی {values[0]}): دادهٔ قبلی کاراکتر ناسازگار با اکسل دارد.")
         if kind == "coin_awards":
             values = [INVALID_XLSX_TEXT.sub("", value) for value in values]
+        if kind == "student_removal":
+            values[1] = INVALID_XLSX_TEXT.sub("", values[1])
         sheet.append(values)
     for row in sheet.iter_rows(min_row=2):
         for cell in row:
@@ -121,11 +125,14 @@ def workbook(kind, rows=(), classroom_id=None, session_date=None, *, coin_catego
     sheet.freeze_panes = "A2"
     sheet.auto_filter.ref = sheet.dimensions
     if kind == "attendance":
-        from openpyxl.worksheet.datavalidation import DataValidation
-
         validation = DataValidation(type="list", formula1='"حاضر,غایب"')
         sheet.add_data_validation(validation)
         validation.add(f"C2:C{max(2, sheet.max_row)}")
+    elif kind == "student_removal":
+        for column, options in (("C", "حفظ,حذف"), ("D", "بله,خیر")):
+            validation = DataValidation(type="list", formula1=f'"{options}"', allow_blank=True, showErrorMessage=True)
+            sheet.add_data_validation(validation)
+            validation.add(f"{column}2:{column}{max(2, sheet.max_row)}")
     metadata = book.create_sheet("_meta")
     metadata.append(["kind", kind])
     metadata.append(["classroom_id", str(classroom_id or "")])
@@ -165,6 +172,8 @@ def parse(content, kind, classroom_id, max_rows=10000, *, coin_categories=()):
                 raise ExcelError("ثبت حضور و غیاب برای آینده مجاز نیست.")
         sheet = book["داده‌ها"]
         expected = HEADERS[kind]
+        if kind == "student_removal" and (sheet.max_column or 0) > len(expected):
+            raise ExcelError("ستون اضافه در قالب حذف دانش‌آموز مجاز نیست.")
         if kind == "coin_awards":
             if not coin_categories or metadata.get("coin_categories") != coin_category_signature(coin_categories):
                 raise ExcelError("بخش‌های امتیاز تغییر کرده‌اند یا قالب قدیمی است؛ نمونهٔ تازهٔ همین کلاس را بگیرید.")
@@ -197,7 +206,20 @@ def parse(content, kind, classroom_id, max_rows=10000, *, coin_categories=()):
                 raise ExcelError(f"ردیف {index}: استفاده از فرمول مجاز نیست.")
             values = [normalize(cell.value) for cell in cells]
             try:
-                if kind == "discounts":
+                if kind == "student_removal":
+                    if len(values) != len(expected):
+                        raise ExcelError("تعداد ستون‌ها با قالب حذف دانش‌آموز یکسان نیست.")
+                    status, permanent = values[2:]
+                    if status in ("", "حفظ") and not permanent:
+                        continue
+                    if status != "حذف":
+                        raise ExcelError("نوع حذف فقط برای ردیفی با وضعیت «حذف» مجاز است.")
+                    if permanent not in ("بله", "خیر"):
+                        raise ExcelError("برای «حذف دائمی؟» صریحاً «بله» یا «خیر» انتخاب کنید.")
+                    key = national_id(values[0])
+                    record = {"national_id": key, "name": values[1], "permanent": permanent == "بله",
+                              "row_number": index}
+                elif kind == "discounts":
                     if any(values[4:]):
                         raise ExcelError("داده‌ای در ستون بدون عنوان وجود دارد.")
                     raw_code = discount_text(cells[2].value)
@@ -278,6 +300,8 @@ def parse(content, kind, classroom_id, max_rows=10000, *, coin_categories=()):
             except (ExcelError, ValueError) as error:
                 raise ExcelError(f"ردیف {index}: {error}") from error
         if not records:
+            if kind == "student_removal":
+                raise ExcelError("هیچ دانش‌آموزی با وضعیت «حذف» انتخاب نشده است.")
             if kind == "discounts":
                 raise ExcelError("در فایل هیچ کدی برای ثبت وارد نشده است.")
             raise ExcelError("فایل هیچ ردیف داده‌ای ندارد.")

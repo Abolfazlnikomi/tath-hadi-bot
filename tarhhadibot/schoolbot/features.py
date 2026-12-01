@@ -85,6 +85,7 @@ def callback_features(data):
         "mark": ["attendance", "manual_attendance"],
         "broadcast": ["broadcast"],
         "remove": ["students"],
+        "remove_excel": ["students", "excel"],
         "toggle": ["students"],
         "unlink": ["students"],
         "purge": ["students"],
@@ -103,6 +104,8 @@ def callback_features(data):
 
 def state_features(data):
     mode = data.get("mode", "")
+    if mode in ("upload_student_removal", "confirm_student_removal"):
+        return ["students", "excel"]
     if mode in ("coins_batch_upload", "coins_batch_confirm"):
         return ["coins", "excel"]
     if mode.startswith("coins_"):
