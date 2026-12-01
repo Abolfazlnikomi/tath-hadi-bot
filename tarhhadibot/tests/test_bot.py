@@ -1940,6 +1940,58 @@ class BotTests(unittest.TestCase):
         with self.sessions() as session:
             self.assertEqual(len(list(session.scalars(select(GlobalDiscount)))), 1)
 
+    def test_discount_delivery_report_tracks_only_successful_sends(self):
+        with self.sessions.begin() as session:
+            student = session.get(Student, self.student_id)
+            student.bale_user_id = student.chat_id = 25
+            session.add_all([
+                Discount(student_id=student.id, classroom_id=self.class_id, code="001-C", description="x" * 2000),
+                GlobalDiscount(student_id=student.id, code="=001", description="y" * 2000),
+            ])
+
+        self.message("🎁 تخفیف‌های من")
+        with self.sessions() as session:
+            self.assertIsNone(session.scalar(select(Discount)).first_sent_at)
+            self.assertIsNone(session.scalar(select(GlobalDiscount)).first_sent_at)
+        self.assertTrue(self.runner.deliver_one())
+        self.assertIn("001-C", self.api.calls[-1][1]["text"])
+        self.assertNotIn("_discount_records", self.api.calls[-1][1])
+        self.api.error = BaleError(403)
+        self.assertTrue(self.runner.deliver_one())
+        self.api.error = None
+        with self.sessions() as session:
+            first_sent_at = session.scalar(select(Discount)).first_sent_at
+            self.assertIsNotNone(first_sent_at)
+            self.assertIsNone(session.scalar(select(GlobalDiscount)).first_sent_at)
+
+        self.callback("discount_report:all", user=25)
+        with self.sessions() as session:
+            self.assertIsNone(session.scalar(select(Outbox).where(Outbox.method == "sendDocument")))
+
+        def report(scope):
+            self.callback(f"discount_report:{scope}")
+            with self.sessions() as session:
+                file = session.scalar(select(Outbox).where(Outbox.method == "sendDocument").order_by(
+                    Outbox.id.desc())).payload["_file"]
+            return load_workbook(BytesIO(base64.b64decode(file["content"]))).active
+
+        sheet = report("all")
+        self.assertEqual(sheet["A2"].value, "0012345678")
+        self.assertEqual(sheet["D2"].value, "001-C")
+        self.assertEqual(sheet["F2"].value, "ارسال موفق")
+        self.assertEqual(sheet["G2"].value, local_time(first_sent_at))
+        self.assertEqual((sheet["D3"].value, sheet["D3"].data_type), ("=001", "s"))
+        self.assertEqual(sheet["F3"].value, "ارسال ثبت نشده")
+        self.assertIsNone(sheet["G3"].value)
+        self.assertEqual(report(self.class_id).max_row, 2)
+
+        self.message("🎁 تخفیف‌های من")
+        while self.runner.deliver_one():
+            pass
+        with self.sessions() as session:
+            self.assertEqual(session.scalar(select(Discount)).first_sent_at, first_sent_at)
+            self.assertIsNotNone(session.scalar(select(GlobalDiscount)).first_sent_at)
+
     def test_discount_import_revalidates_and_reports_actual_row(self):
         owner = self.config.admin_id
         with self.sessions.begin() as session:

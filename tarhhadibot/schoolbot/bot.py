@@ -26,7 +26,7 @@ from .models import (
     Attendance, Audit, Classroom, Conversation, Discount, Enrollment, GlobalDiscount, LoginThrottle, Outbox, Setting,
     Student, utcnow,
 )
-from .parent_meetings import MENTOR_MEETING_BUTTON, PARENT_BUTTON, ParentMeetingsMixin
+from .parent_meetings import MENTOR_MEETING_BUTTON, PARENT_BUTTON, ParentMeetingsMixin, local_time
 from .planning import PLAN_BUTTON, PlanningMixin
 from .preferences import is_admin, records_button, records_title, save_setting
 from .reminders import SmartRemindersMixin
@@ -771,6 +771,9 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
             output = "\n\n".join(f"کلاس: {title}\n{item.jalali_date}: {attendance_label(item)}" for item, title in records)
             self.say(session, chat_id, output or "هنوز حضور و غیابی برای شما ثبت نشده است.")
         elif text in ("🎁 تخفیف‌های من", records_button(session)):
+            if student.chat_id != chat_id:
+                self.say(session, chat_id, "برای دریافت کد از حساب متصل به پرونده استفاده کنید.")
+                return
             discounts = session.execute(select(Discount, Classroom.title).join(
                 Classroom, Classroom.id == Discount.classroom_id,
             ).join(Enrollment, (Enrollment.classroom_id == Discount.classroom_id) &
@@ -787,14 +790,30 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
             general_scope = "🌐 تخفیف سراسری (مستقل از کلاس)" if is_discounts else "🌐 سراسری (مستقل از کلاس)"
             entries = [(item, f"🏫 {class_scope}: {class_title}") for item, class_title in discounts]
             entries.extend((item, general_scope) for item in general_discounts)
-            output = "\n\n".join(
-                f"{scope}\n🏷 {value_label}: {item.code}"
-                + (f"\n📝 توضیح: {item.description}" if item.description else "")
-                for item, scope in entries
-            )
             heading = "🎁 تخفیف‌های شما" if is_discounts else f"🎁 {title}"
             empty = "هنوز تخفیفی برای شما ثبت نشده است." if is_discounts else f"در بخش «{title}» رکوردی برای شما ثبت نشده است."
-            self.say(session, chat_id, f"{heading}\n\n{output or empty}")
+            if not entries:
+                self.say(session, chat_id, f"{heading}\n\n{empty}")
+                return
+            chunks = []
+            output, record_ids = heading, []
+            for item, scope in entries:
+                block = f"\n\n{scope}\n🏷 {value_label}: {item.code}"
+                if item.description:
+                    block += f"\n📝 توضیح: {item.description}"
+                if record_ids and len(output) + len(block) > 3500:
+                    chunks.append((output, record_ids))
+                    output, record_ids = heading, []
+                output += block
+                record_ids.append(("class" if isinstance(item, Discount) else "global", item.id))
+            chunks.append((output, record_ids))
+            nonce = secrets.token_hex(12)
+            for index, (output, record_ids) in enumerate(chunks):
+                payload = {"chat_id": chat_id, "text": output, "_discount_records": record_ids}
+                if index == len(chunks) - 1:
+                    payload["reply_markup"] = self.menu(session, user_id=user_id)
+                session.add(Outbox(method="sendMessage", payload=payload,
+                                   dedupe_key=f"discount_delivery:{student.id}:{user_id}:{nonce}:{index}"))
         elif text in (CONTACT_BUTTON, "☎️ راه‌های ارتباطی"):
             self.contacts(session, chat_id)
         else:
@@ -899,7 +918,8 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
             self.set_state(state)
             rows = [[("تخفیف بر اساس کلاس", "discount_classes:0")]]
             if enabled(session, "excel"):
-                rows += [[("دریافت اکسل همهٔ دانش‌آموزان فعال", "export:discounts:all")],
+                rows += [[("📊 گزارش اکسل وضعیت ارسال کدها", "discount_report:all")],
+                         [("دریافت اکسل همهٔ دانش‌آموزان فعال", "export:discounts:all")],
                          [("بارگذاری اکسل سراسری", "upload:discounts:all")]]
             self.say(session, chat_id,
                      "تخفیف کلاسی فقط در همان کلاس نمایش داده می‌شود. تخفیف سراسری برای هر دانش‌آموز، مستقل از کلاس است.",
@@ -1226,6 +1246,15 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
         if action in ("discount_classes", "discount_class", "discount_roster", "discount_student"):
             self.discount_callback(session, chat_id, state, action, parts[1:])
             return
+        if action == "discount_report" and len(parts) == 2:
+            if parts[1] == "all":
+                self.discount_report(session, chat_id, user_id)
+            elif (values := identifiers(parts[1:], ID_MAX)) is not None:
+                if session.get(Classroom, values[0]) is None:
+                    self.say(session, chat_id, "کلاس یافت نشد.")
+                else:
+                    self.discount_report(session, chat_id, user_id, values[0])
+            return
         if action in ("archived_students", "student_profile"):
             values = identifiers(parts[1:], ID_MAX)
             if values is None:
@@ -1451,7 +1480,8 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
             rows = [[("انتخاب دانش‌آموز از فهرست", f"discount_roster:{classroom_id}:0")],
                     [("ثبت با کد ملی", f"record:{classroom_id}")]]
             if enabled(session, "excel"):
-                rows += [[("دریافت اکسل تخفیف کلاس", f"export:discounts:{classroom_id}")],
+                rows += [[("📊 گزارش اکسل وضعیت ارسال کدها", f"discount_report:{classroom_id}")],
+                         [("دریافت اکسل تخفیف کلاس", f"export:discounts:{classroom_id}")],
                          [("بارگذاری اکسل تخفیف کلاس", f"upload:discounts:{classroom_id}")]]
             rows.append([("فهرست کلاس‌ها", "discount_classes:0")])
             self.say(session, chat_id, f"{records_title(session)} | کلاس {classroom.title}", inline(rows))
@@ -1497,6 +1527,37 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
         self.say(session, chat_id,
                  f"حاضر: {present} | غایب: {len(roster) - present}\nثبت و ارسال اعلان داخل بات تأیید شود؟",
                  inline([[("تأیید ثبت", f"confirm:{nonce}"), ("لغو", "cancel")]]))
+
+    def discount_report(self, session, chat_id, user_id, classroom_id=None):
+        class_codes = select(Discount, Student, Classroom.title).join(
+            Student, Student.id == Discount.student_id,
+        ).join(Classroom, Classroom.id == Discount.classroom_id).order_by(Classroom.title, Student.full_name, Discount.id)
+        if classroom_id is not None:
+            class_codes = class_codes.where(Discount.classroom_id == classroom_id)
+
+        def report_row(item, student, scope):
+            sent = item.first_sent_at
+            return (student.national_id, student.full_name, scope, item.code, item.description,
+                    "ارسال موفق" if sent else "ارسال ثبت نشده", local_time(sent) if sent else "")
+
+        rows = [report_row(item, student, f"کلاس: {title}")
+                for item, student, title in session.execute(class_codes)]
+        if classroom_id is None:
+            global_codes = select(GlobalDiscount, Student).join(
+                Student, Student.id == GlobalDiscount.student_id,
+            ).order_by(Student.full_name, GlobalDiscount.id)
+            rows.extend(report_row(item, student, "سراسری") for item, student in session.execute(global_codes))
+        try:
+            content = excel.workbook("discount_report", rows, classroom_id)
+        except excel.ExcelError as error:
+            self.say(session, chat_id, f"فایل ساخته نشد: {error}")
+            return
+        session.add(Outbox(method="sendDocument", payload={
+            "chat_id": chat_id,
+            "caption": "گزارش وضعیت ارسال کدها؛ ارسال موفق به معنی خواندن پیام یا استفاده از کد نیست.",
+            "_file": {"name": f"discounts-report-{classroom_id or 'all'}-{excel.today()[0].isoformat()}.xlsx",
+                      "content": base64.b64encode(content).decode("ascii")},
+        }, dedupe_key=f"discount_export:{user_id}:{secrets.token_hex(12)}"))
 
     def export(self, session, chat_id, kind, classroom_id, template=False, *, user_id):
         current_date, jalali = excel.today()

@@ -68,6 +68,7 @@ class Discount(Base):
     student_id: Mapped[int] = mapped_column(ForeignKey("students.id"))
     code: Mapped[str] = mapped_column(String(200))
     description: Mapped[str] = mapped_column(Text, default="")
+    first_sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class GlobalDiscount(Base):
@@ -77,6 +78,7 @@ class GlobalDiscount(Base):
     student_id: Mapped[int] = mapped_column(ForeignKey("students.id"))
     code: Mapped[str] = mapped_column(String(200))
     description: Mapped[str] = mapped_column(Text, default="")
+    first_sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class AbsenceRequest(Base):

@@ -93,6 +93,7 @@ def callback_features(data):
         "discount_class": ["discounts"],
         "discount_roster": ["discounts"],
         "discount_student": ["discounts"],
+        "discount_report": ["discounts", "excel"],
         "absence": ["absence"],
         "absence_list": ["absence"],
     }.get(action, [])

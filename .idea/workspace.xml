@@ -3,6 +3,15 @@
   <component name="ChangeListManager">
     <list default="true" id="df18c4f6-24ab-44b1-ad50-7a1ea56a0574" name="Changes" comment="">
       <change beforePath="$PROJECT_DIR$/.idea/workspace.xml" beforeDir="false" afterPath="$PROJECT_DIR$/.idea/workspace.xml" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/tarhhadibot/README.md" beforeDir="false" afterPath="$PROJECT_DIR$/tarhhadibot/README.md" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/tarhhadibot/schoolbot/backup_archive.py" beforeDir="false" afterPath="$PROJECT_DIR$/tarhhadibot/schoolbot/backup_archive.py" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/tarhhadibot/schoolbot/bot.py" beforeDir="false" afterPath="$PROJECT_DIR$/tarhhadibot/schoolbot/bot.py" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/tarhhadibot/schoolbot/excel.py" beforeDir="false" afterPath="$PROJECT_DIR$/tarhhadibot/schoolbot/excel.py" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/tarhhadibot/schoolbot/features.py" beforeDir="false" afterPath="$PROJECT_DIR$/tarhhadibot/schoolbot/features.py" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/tarhhadibot/schoolbot/models.py" beforeDir="false" afterPath="$PROJECT_DIR$/tarhhadibot/schoolbot/models.py" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/tarhhadibot/schoolbot/runtime.py" beforeDir="false" afterPath="$PROJECT_DIR$/tarhhadibot/schoolbot/runtime.py" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/tarhhadibot/schoolbot/service.py" beforeDir="false" afterPath="$PROJECT_DIR$/tarhhadibot/schoolbot/service.py" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/tarhhadibot/tests/test_bot.py" beforeDir="false" afterPath="$PROJECT_DIR$/tarhhadibot/tests/test_bot.py" afterDir="false" />
     </list>
     <option name="SHOW_DIALOG" value="false" />
     <option name="HIGHLIGHT_CONFLICTS" value="true" />
@@ -50,7 +59,7 @@
       <workItem from="1795935443745" duration="1850000" />
       <workItem from="1795938993929" duration="76000" />
       <workItem from="1795963811899" duration="2519000" />
-      <workItem from="1796112071977" duration="1652000" />
+      <workItem from="1796112071977" duration="3505000" />
     </task>
     <servers />
   </component>

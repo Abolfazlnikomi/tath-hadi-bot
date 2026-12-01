@@ -53,6 +53,22 @@ def discount_scope(classroom_id):
     return Discount, {"classroom_id": classroom_id}
 
 
+def discount_delivery_records(session, student_id, user_id, payload):
+    student = session.get(Student, student_id)
+    if (student is None or not student.active or student.bale_user_id != user_id
+            or student.chat_id != payload["chat_id"]):
+        return []
+    records = []
+    for scope, identifier in payload["_discount_records"]:
+        model = Discount if scope == "class" else GlobalDiscount
+        record = session.get(model, identifier)
+        if (record is None or record.student_id != student_id
+                or (scope == "class" and session.get(Enrollment, (record.classroom_id, student_id)) is None)):
+            return []
+        records.append(record)
+    return records
+
+
 def previously_removed(session, student_id, classroom_id):
     return session.scalar(select(Audit.id).where(
         Audit.action == "remove_enrollment",

@@ -21,6 +21,7 @@ from .models import Base, Conversation, Inbox, LoginThrottle, Outbox, Setting, u
 from .parent_meetings import parent_delivery_stage, schedule_parent_meetings
 from .preferences import is_admin
 from .reminders import valid_reminder_delivery
+from .service import discount_delivery_records
 from .surveys import valid_survey_delivery
 
 
@@ -87,9 +88,12 @@ class Runner:
             if "negative" not in {column["name"] for column in inspect(connection).get_columns("coin_categories")}:
                 connection.exec_driver_sql("ALTER TABLE coin_categories ADD COLUMN negative BOOLEAN NOT NULL DEFAULT FALSE")
             attendance_columns = {column["name"] for column in inspect(connection).get_columns("attendance")}
+            timestamp = "TIMESTAMP WITH TIME ZONE" if self.engine.dialect.name == "postgresql" else "DATETIME"
             if "absence_marked_at" not in attendance_columns:
-                timestamp = "TIMESTAMP WITH TIME ZONE" if self.engine.dialect.name == "postgresql" else "DATETIME"
                 connection.exec_driver_sql(f"ALTER TABLE attendance ADD COLUMN absence_marked_at {timestamp}")
+            for table in ("discounts", "global_discounts"):
+                if "first_sent_at" not in {column["name"] for column in inspect(connection).get_columns(table)}:
+                    connection.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN first_sent_at {timestamp}")
             if "late_seconds" not in attendance_columns:
                 connection.exec_driver_sql("ALTER TABLE attendance ADD COLUMN late_seconds INTEGER")
             if "attendance_only" not in {column["name"] for column in inspect(connection).get_columns("mentors")}:
@@ -179,8 +183,15 @@ class Runner:
             if message is None:
                 return False
             key = message.dedupe_key or ""
+            discount_records = None
+            if key.startswith("discount_delivery:"):
+                _, student_id, user_id, _, _ = key.split(":")
+                discount_records = discount_delivery_records(
+                    session, int(student_id), int(user_id), message.payload,
+                ) if enabled(session, "discounts") else []
             parent_stage = parent_delivery_stage(session, message, utcnow()) if key.startswith("pm:") else None
-            if ((key.startswith("pm:") and parent_stage is None)
+            if ((discount_records is not None and not discount_records)
+                    or (key.startswith("pm:") and parent_stage is None)
                     or (key.startswith("discount_export:") and not (
                         is_admin(session, int(key.split(":")[1]), self.config.admin_id)
                         and enabled(session, "discounts") and enabled(session, "excel")))
@@ -205,7 +216,11 @@ class Runner:
                 if message.method == BACKUP_METHOD:
                     self.api.call("sendDocument", backup_document(session, self.config, message.payload["chat_id"]))
                 else:
-                    self.api.call(message.method, message.payload)
+                    payload = message.payload
+                    if discount_records:
+                        payload = dict(payload)
+                        payload.pop("_discount_records")
+                    self.api.call(message.method, payload)
             except BackupError as error:
                 self.bot.say(session, message.payload["chat_id"], str(error))
                 message.status = "failed"
@@ -222,10 +237,17 @@ class Runner:
                         self.bot.say(session, message.payload["chat_id"],
                                      "ارسال بک‌آپ انجام نشد؛ دوباره درخواست بدهید یا فایل را مستقیم از سرور بگیرید.")
                         message.payload = {}
+                    elif discount_records:
+                        message.payload = {}
                 else:
                     delay = error.retry_after or min(300, 2 ** min(message.attempts, 8))
                     message.available_at = utcnow() + timedelta(seconds=delay)
             else:
+                if discount_records:
+                    sent_at = utcnow()
+                    for record in discount_records:
+                        if record.first_sent_at is None:
+                            record.first_sent_at = sent_at
                 if parent_stage is not None and message.method == "sendMessage":
                     parent_stage.delivered_at = utcnow()
                 message.status = "sent"

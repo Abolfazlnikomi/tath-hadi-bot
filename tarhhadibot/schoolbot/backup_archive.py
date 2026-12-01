@@ -103,7 +103,11 @@ def archive_rows(config, encrypted):
             if not isinstance(rows, list):
                 raise ValueError
             for row in rows:
-                if not isinstance(row, dict) or set(row) != set(table.columns.keys()):
+                if not isinstance(row, dict):
+                    raise ValueError
+                if table_name in ("discounts", "global_discounts"):
+                    row.setdefault("first_sent_at", None)
+                if set(row) != set(table.columns.keys()):
                     raise ValueError
                 for column in table.columns:
                     value = row[column.name]

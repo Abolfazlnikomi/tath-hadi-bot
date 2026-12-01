@@ -17,6 +17,8 @@ HEADERS = {
     "attendance": ["کد ملی", "نام و نام خانوادگی", "وضعیت (حاضر / غایب)", "مدت تأخیر (ساعت:دقیقه:ثانیه)"],
     "late_attendance": ["کد ملی", "نام و نام خانوادگی", "تاریخ شمسی", "ساعت ثبت غیبت", "ساعت ثبت حضور", "مدت تأخیر (ساعت:دقیقه:ثانیه)"],
     "discounts": ["کد ملی", "نام و نام خانوادگی", "کد تخفیف", "توضیحات/عنوان دوره"],
+    "discount_report": ["کد ملی", "نام و نام خانوادگی", "محدوده", "کد تخفیف", "توضیحات/عنوان دوره",
+                        "وضعیت ارسال", "اولین ارسال (شمسی، تهران)"],
     "meeting_invites": ["کد ملی"],
     "observations": ["کلاس", "کد ملی", "نام و نام خانوادگی", "تاریخ شمسی", "توضیح"],
     "weekly_absences": ["کلاس", "کد ملی", "نام و نام خانوادگی", "تاریخ شمسی", "علت ثبت‌شده"],
@@ -90,7 +92,7 @@ def workbook(kind, rows=(), classroom_id=None, session_date=None):
         cell.fill = PatternFill("solid", fgColor="245B78")
     for index, row in enumerate(rows, 2):
         values = [str(value) if value is not None else "" for value in row]
-        if kind == "discounts" and any(INVALID_XLSX_TEXT.search(value) for value in values):
+        if kind in ("discounts", "discount_report") and any(INVALID_XLSX_TEXT.search(value) for value in values):
             raise ExcelError(f"ردیف {index} (کد ملی {values[0]}): دادهٔ قبلی کاراکتر ناسازگار با اکسل دارد.")
         sheet.append(values)
     for row in sheet.iter_rows(min_row=2):
