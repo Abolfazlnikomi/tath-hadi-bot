@@ -91,7 +91,9 @@ class BotTests(unittest.TestCase):
     def message(self, text="", user=25, document=None, chat_type="private", **extra):
         self.counter += 1
         message = {"message_id": self.counter, "from": {"id": user},
-                   "chat": {"id": user, "type": chat_type}, "text": text, **extra}
+                   "chat": {"id": user, "type": chat_type}, **extra}
+        if text is not None:
+            message["text"] = text
         if document:
             message["document"] = document
         update = {"update_id": self.counter, "message": message}
@@ -1295,7 +1297,8 @@ class BotTests(unittest.TestCase):
         self.assertIn("گیف", self.latest_text())
         self.message(user=owner, animation={"file_id": ""})
         self.assertIn("گیف بفرستید", self.latest_text())
-        self.message(user=owner, animation={"file_id": "test-gif"})
+        self.message(None, user=owner, animation={"file_id": "test-gif"})
+        self.assertIn("گیف سکه ذخیره شد", self.latest_text())
         self.message(COINS_STUDENT_BUTTON)
         while self.runner.deliver_one():
             pass
@@ -1311,6 +1314,24 @@ class BotTests(unittest.TestCase):
             pass
         self.assertNotIn("sendAnimation", [method for method, _ in self.api.calls])
         self.assertIn("موجودی: 0 سکه", self.api.calls[-1][1]["text"])
+
+    def test_coin_wallet_accepts_gif_documents_but_not_other_files(self):
+        self.login_student()
+        owner = self.config.admin_id
+        for metadata in ({"mime_type": "image/gif"}, {"file_name": "coins.GIF"}):
+            with self.subTest(metadata=metadata):
+                self.callback("coins:media")
+                self.message(None, user=owner, document={"file_id": "pdf", "file_name": "coins.pdf"})
+                self.assertIn("گیف بفرستید", self.latest_text())
+                self.message(None, user=owner, document={"file_id": "gif-file", **metadata})
+                self.assertIn("گیف سکه ذخیره شد", self.latest_text())
+                self.api.calls.clear()
+                self.message(COINS_STUDENT_BUTTON)
+                while self.runner.deliver_one():
+                    pass
+                wallet_calls = [(method, payload) for method, payload in self.api.calls if payload.get("chat_id") == 25]
+                self.assertEqual(wallet_calls[-2], ("sendDocument", {"chat_id": 25, "document": "gif-file"}))
+                self.assertIn("موجودی: 0 سکه", wallet_calls[-1][1]["text"])
 
     def test_coin_wallet_still_works_with_invalid_optional_media(self):
         self.login_student()

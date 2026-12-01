@@ -28,7 +28,9 @@ TITLE_TRANSLATION = str.maketrans("يك", "یک")
 NEGATIVE_TITLE = "کسر سکه"
 EXCEL_TITLE = "ثبت گروهی اکسل"
 PERSONAL_EDIT = "ویرایش امتیاز شخصی دانش آموز"
-COIN_MEDIA_METHODS = {"photo": "sendPhoto", "sticker": "sendSticker", "animation": "sendAnimation"}
+COIN_MEDIA_METHODS = {
+    "photo": "sendPhoto", "sticker": "sendSticker", "animation": "sendAnimation", "document": "sendDocument",
+}
 SIGNED_AMOUNT = case((CoinAward.negative.is_(True), -CoinAward.amount), else_=CoinAward.amount)
 NET_AMOUNT = case((CoinAward.revoked.is_(True), 0), else_=SIGNED_AMOUNT)
 
@@ -122,6 +124,24 @@ def _coin_notice_payload(classroom, student, award):
     }
 
 
+def _incoming_coin_media(message):
+    for kind in ("photo", "sticker", "document", "animation"):
+        item = message.get(kind)
+        if kind == "photo" and isinstance(item, list) and item:
+            item = item[-1]
+        if not isinstance(item, dict):
+            continue
+        if kind == "document":
+            mime_type, name = item.get("mime_type"), item.get("file_name")
+            if not ((isinstance(mime_type, str) and mime_type.strip().lower() == "image/gif")
+                    or (isinstance(name, str) and name.lower().endswith(".gif"))):
+                continue
+        file_id = item.get("file_id")
+        if isinstance(file_id, str) and 1 <= len(file_id) <= 512:
+            return kind, file_id
+    return None
+
+
 def coin_delivery_payload(session, message):
     parts = (message.dedupe_key or "").split(":")
     if len(parts) != 3 or not all(re.fullmatch(r"[0-9]{1,19}", value) for value in parts[1:]):
@@ -141,9 +161,10 @@ def coin_delivery_payload(session, message):
 
 
 class CoinsMixin:
-    def coins_menu(self, session, chat_id, state):
+    def coins_menu(self, session, chat_id, state, notice=None):
         self.set_state(state)
-        self.say(session, chat_id, "🪙 مدیریت امتیازات و سکه‌های هادی", _keyboard([
+        heading = "🪙 مدیریت امتیازات و سکه‌های هادی"
+        self.say(session, chat_id, f"{notice}\n\n{heading}" if notice else heading, _keyboard([
             [("ایجاد بخش امتیاز مثبت", "coins:new")],
             [("ایجاد بخش امتیاز منفی", "coins:newnegative")],
             [("ویرایش بخش‌های مثبت", "coins:managepositive:0")],
@@ -206,24 +227,20 @@ class CoinsMixin:
             self.say(session, chat_id, "برای ثبت گروهی از دکمهٔ تأیید استفاده کنید یا «لغو» بفرستید.")
             return
         if mode == "coins_media":
-            media = session.get(Setting, "coin_media")
             if text == "-":
-                if media:
-                    session.delete(media)
+                stored = session.get(Setting, "coin_media")
+                if stored:
+                    session.delete(stored)
+                notice = "✅ رسانهٔ سکه حذف شد."
             else:
-                incoming = message or {}
-                for kind in COIN_MEDIA_METHODS:
-                    item = incoming.get(kind)
-                    if kind == "photo" and isinstance(item, list) and item:
-                        item = item[-1]
-                    file_id = item.get("file_id") if isinstance(item, dict) else None
-                    if isinstance(file_id, str) and 1 <= len(file_id) <= 512:
-                        save_setting(session, "coin_media", json.dumps([kind, file_id]))
-                        break
-                else:
-                    self.say(session, chat_id, "عکس، استیکر یا گیف بفرستید؛ برای حذف رسانه «-» را بفرستید.")
+                media = _incoming_coin_media(message or {})
+                if media is None:
+                    self.say(session, chat_id, "عکس، استیکر یا گیف بفرستید. گیف را می‌توانید به‌صورت فایل .gif هم بفرستید؛ برای حذف رسانه «-» را بفرستید.")
                     return
-            self.coins_menu(session, chat_id, state)
+                save_setting(session, "coin_media", json.dumps(media))
+                label = {"photo": "عکس", "sticker": "استیکر"}.get(media[0], "گیف")
+                notice = f"✅ {label} سکه ذخیره شد."
+            self.coins_menu(session, chat_id, state, notice=notice)
             return
         if mode == "coins_adjust":
             self.coins_adjust(session, chat_id, user_id, state, text)
@@ -331,7 +348,7 @@ class CoinsMixin:
             return
         if action == "media" and not args:
             self.set_state(state, mode="coins_media")
-            self.say(session, chat_id, "عکس، استیکر یا گیف دلخواه را بفرستید؛ برای حذف رسانه «-» را بفرستید.")
+            self.say(session, chat_id, "عکس، استیکر یا گیف دلخواه را بفرستید. فایل .gif هم پذیرفته می‌شود؛ برای حذف رسانه «-» را بفرستید.")
             return
         if action in ("new", "newnegative") and not args:
             negative = action == "newnegative"
