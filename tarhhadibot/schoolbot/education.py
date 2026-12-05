@@ -20,7 +20,7 @@ from .planning import PLAN_BUTTON
 
 
 PAGE_SIZE = 8
-ADMIN_OPERATIONS = {"mentor_add", "assign", "guardian_add", "guardian_remove"}
+ADMIN_OPERATIONS = {"mentor_add", "mentor_delete", "assign", "guardian_add", "guardian_remove", "student_add"}
 ROUTES = {
     "class": (None, 1), "roster": ("roster", 2), "student": ("roster", 2),
     "reports": ("reports", 2), "report": ("reports", 2), "reportnew": ("reports", 1),
@@ -146,7 +146,8 @@ class EducationMixin(EducationAdminMixin, EducationAttendanceMixin, EducationHom
         if operation in ADMIN_OPERATIONS:
             if not admin:
                 self.say(session, chat_id, "فقط ادمین به این عملیات دسترسی دارد.")
-            return admin
+                return False
+            return operation != "student_add" or self.allow(session, chat_id, ["students"])
         if operation in OPERATION_FEATURE:
             if operation == "roll" and data.get("history") and not self.allow(session, chat_id, ["attendance_history"]):
                 return False
@@ -210,7 +211,7 @@ class EducationMixin(EducationAdminMixin, EducationAttendanceMixin, EducationHom
         scope = (user_id, classroom_id, feature, 0)
         if action == "class":
             routes = {"roster": "roster", "reports": "reports", "attendance": "attendance",
-                      "homework": "homework", "family": "family", "coins": "coins", "behavior": "behavior"}
+                      "homework": "homework", "coins": "coins", "behavior": "behavior"}
             rows = [[(label, f"ed:{routes[key]}:{classroom_id}:0" if key != "coins" else f"coins:class:{classroom_id}")]
                     for key, (_, label) in PERMISSIONS.items()
                     if key in routes and class_access(session, self.config.admin_id, user_id, classroom_id, key)
@@ -218,7 +219,9 @@ class EducationMixin(EducationAdminMixin, EducationAttendanceMixin, EducationHom
             if enabled(session, "consultations") and class_access(
                     session, self.config.admin_id, user_id, classroom_id, "consultation"):
                 rows.append([(CONSULTATION_BUTTON, f"cs:list:{classroom_id}:0")])
-            if class_access(session, self.config.admin_id, user_id, classroom_id, "plan"):
+            if class_access(session, self.config.admin_id, user_id, classroom_id, "family"):
+                rows.append([("✉️ پیام به ولی و شماره تماس", f"ed:family:{classroom_id}:0")])
+            if enabled(session, "plan") and class_access(session, self.config.admin_id, user_id, classroom_id, "plan"):
                 rows.append([(PLAN_BUTTON, f"gp:list:{classroom_id}:0")])
             if admin:
                 rows.extend([[("مدیریت اولیا", f"ed:guardians:{classroom_id}:0")],
@@ -228,13 +231,17 @@ class EducationMixin(EducationAdminMixin, EducationAttendanceMixin, EducationHom
                                rows + [[("بازگشت به کلاس‌ها", "ed:classes:0")]], scope)
         elif action in ("roster", "family"):
             query = class_students(classroom_id, include_inactive=True).order_by(Student.active.desc(), Student.full_name, Student.id)
+            controls = []
+            if action == "family":
+                controls.append(("پیام گروهی به اولیای همین کلاس", f"ed:familymsg:{classroom_id}:0"))
+            elif admin and enabled(session, "students"):
+                controls.append(("➕ افزودن دستی دانش‌آموز", f"ed:addstudent:{classroom_id}"))
             self.education_page(session, chat_id, query,
                                 values[1], f"ed:{action}:{classroom_id}",
-                                "فهرست دانش‌آموزان" if action == "roster" else "انتخاب مخاطب خانواده",
+                                "فهرست دانش‌آموزان" if action == "roster" else "پیام به ولی | انتخاب دانش‌آموز",
                                 lambda student: (student.full_name + ("" if student.active else " (غیرفعال)"),
                                                  f"ed:{'student' if action == 'roster' else 'familycontact'}:{classroom_id}:{student.id}"),
-                                ([("پیام گروهی به اولیای همین کلاس", f"ed:familymsg:{classroom_id}:0")]
-                                 if action == "family" else []) + [("بازگشت", back)], scope)
+                                controls + [("بازگشت", back)], scope)
         elif action == "student":
             student = class_member(session, classroom_id, values[1])
             if student is None:
@@ -242,11 +249,14 @@ class EducationMixin(EducationAdminMixin, EducationAttendanceMixin, EducationHom
                 return
             contact = "متصل" if student.bale_user_id is not None else "متصل‌نشده"
             can_view_phones = class_access(session, self.config.admin_id, user_id, classroom_id, "family")
+            rows = []
+            if can_view_phones and student.active:
+                rows.append([("✉️ پیام به ولی", f"ed:familymsg:{classroom_id}:{student.id}")])
             self.education_say(session, chat_id, f"نام: {student.full_name}\nکلاس: {classroom.title}"
                                f"\nشناسه داخلی: {student.id}\nحساب بات: {contact}"
                                f"\nدسترسی: {'فعال' if student.active else 'غیرفعال'}"
                                + (family_phones(student) if can_view_phones else ""),
-                               [[("بازگشت", f"ed:roster:{classroom_id}:0")]],
+                               rows + [[("بازگشت", f"ed:roster:{classroom_id}:0")]],
                                (user_id, classroom_id, "roster+family" if can_view_phones else feature, student.id))
         elif action in ("attendancephone", "attendancecontact"):
             if action == "attendancephone":

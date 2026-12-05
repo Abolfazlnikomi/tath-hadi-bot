@@ -1,14 +1,15 @@
-from sqlalchemy import select
+from sqlalchemy import delete, select
 
 from . import excel
 from .education_access import ID_MAX, PERMISSIONS, USER_MAX, active_member, class_students, identifiers
-from .education_models import AbsenceFollowup, GuardianAccount, GuardianLink, Mentor, MentorClass
-from .models import Attendance, Classroom, Student
+from .education_models import AbsenceFollowup, GuardianAccount, GuardianLink, Mentor, MentorClass, MentorRegistration
+from .models import Attendance, Classroom, Conversation, Enrollment, Student
 
 
 ADMIN_ROUTES = {
     "manage", "add", "addattendance", "uploadmentor", "mentor", "active", "assign", "mclass", "perm", "unassign",
     "guardians", "guardian", "glink", "gunlink", "familylog", "familyview", "referralqueue",
+    "delmentor", "addstudent",
 }
 
 
@@ -21,11 +22,21 @@ class EducationAdminMixin:
             "guardians": (ID_MAX, ID_MAX), "guardian": (ID_MAX, ID_MAX, ID_MAX),
             "glink": (ID_MAX, ID_MAX), "gunlink": (ID_MAX, ID_MAX, USER_MAX),
             "familylog": (ID_MAX, ID_MAX), "familyview": (ID_MAX, ID_MAX), "referralqueue": (ID_MAX,),
+            "delmentor": (USER_MAX,), "addstudent": (ID_MAX,),
         }
         values = identifiers(args, *limits[action])
         if values is None:
             return
         self.set_state(state)
+        if action == "addstudent":
+            classroom = session.get(Classroom, values[0])
+            if classroom is None:
+                self.say(session, chat_id, "کلاس پیدا نشد.")
+            elif self.allow(session, chat_id, ["students"]):
+                self.education_form(session, chat_id, state, "student_add",
+                                    f"افزودن دانش‌آموز به «{classroom.title}»\nکد ملی ۱۰ رقمی را بفرستید.",
+                                    classroom_id=classroom.id)
+            return
         if action == "manage":
             self.education_page(session, chat_id, select(Mentor).order_by(Mentor.name, Mentor.user_id),
                                 values[0], "ed:manage", "مدیریت مربیان",
@@ -59,6 +70,12 @@ class EducationAdminMixin:
         if mentor is None:
             self.say(session, chat_id, "مربی پیدا نشد.")
             return
+        if action == "delmentor":
+            self.education_preview(session, chat_id, state, "mentor_delete",
+                                   f"حساب مربی «{mentor.name}» و دسترسی او به همهٔ کلاس‌ها حذف شود؟"
+                                   "\nگزارش‌ها و سایر سوابق ثبت‌شده باقی می‌مانند.",
+                                   f"ed:mentor:{mentor.user_id}", label="تأیید حذف", mentor_id=mentor.user_id)
+            return
         if action == "active":
             mentor.active = bool(values[1])
             self.audit(session, user_id, "mentor_status", mentor_id=mentor.user_id, active=mentor.active)
@@ -68,6 +85,7 @@ class EducationAdminMixin:
                                f"\nوضعیت: {'فعال' if mentor.active else 'غیرفعال'}", [
                 [("کلاس‌ها و مجوزها", f"ed:assign:{mentor.user_id}:0")],
                 [("غیرفعال‌کردن" if mentor.active else "فعال‌کردن", f"ed:active:{mentor.user_id}:{int(not mentor.active)}")],
+                [("حذف مربی (حفظ سوابق)", f"ed:delmentor:{mentor.user_id}")],
                 [("بازگشت به مربیان", "ed:manage:0")],
             ])
             return
@@ -110,6 +128,8 @@ class EducationAdminMixin:
         for index, (permission, (bit, label)) in enumerate(PERMISSIONS.items()):
             if mentor.attendance_only and permission not in ("attendance", "family", "early"):
                 continue
+            if mentor.attendance_only and permission == "family":
+                label = "شماره تماس ولی"
             granted = bool(assignment.permissions & bit)
             rows.append([(f"{'✅' if granted else '⛔'} {label}", f"ed:perm:{mentor.user_id}:{classroom.id}:{index}:{int(not granted)}")])
         rows.extend([[("قطع دسترسی به این کلاس", f"ed:unassign:{mentor.user_id}:{classroom.id}")],
@@ -155,7 +175,9 @@ class EducationAdminMixin:
             [("اتصال ولی جدید", f"ed:glink:{prefix}"), ("بازگشت", f"ed:guardians:{classroom_id}:0")])
 
     def education_admin_form(self, session, chat_id, state, data, text):
-        if data["operation"] == "mentor_add":
+        if data["operation"] == "student_add":
+            self.education_student_add_form(session, chat_id, state, data, text)
+        elif data["operation"] == "mentor_add":
             fields = text.splitlines()
             name = " ".join(fields[0].split()) if len(fields) == 2 else ""
             values = identifiers([excel.normalize(fields[1])], USER_MAX) if name and len(name) <= 100 else None
@@ -167,7 +189,7 @@ class EducationAdminMixin:
             self.education_preview(session, chat_id, state, "mentor_add",
                                    f"«{name}» با شناسه {values[0]} به‌عنوان {role} ثبت شود؟",
                                    "ed:manage:0", mentor_id=values[0], name=name, attendance_only=limited)
-        else:
+        elif data["operation"] == "guardian_add":
             values = identifiers([excel.normalize(text)], USER_MAX)
             student = active_member(session, data["classroom_id"], data["student_id"])
             if student is None:
@@ -185,7 +207,24 @@ class EducationAdminMixin:
 
     def education_admin_commit(self, session, chat_id, user_id, state, data):
         operation = data["operation"]
-        if operation == "mentor_add":
+        if operation == "student_add":
+            self.education_student_add_commit(session, chat_id, user_id, data)
+        elif operation == "mentor_delete":
+            mentor_id = data["mentor_id"]
+            mentor = session.get(Mentor, mentor_id, with_for_update=True)
+            if mentor is None:
+                self.say(session, chat_id, "مربی پیدا نشد.")
+                return
+            session.execute(delete(MentorClass).where(MentorClass.mentor_id == mentor_id))
+            session.execute(delete(MentorRegistration).where(MentorRegistration.user_id == mentor_id))
+            conversation = session.get(Conversation, mentor_id)
+            if conversation is not None:
+                self.set_state(conversation)
+            session.delete(mentor)
+            self.audit(session, user_id, "mentor_delete", mentor_id=mentor_id)
+            self.education_say(session, chat_id, "حساب و دسترسی‌های مربی حذف شد؛ سوابق کلاس‌ها باقی ماند.",
+                               [[("بازگشت به مربیان", "ed:manage:0")]])
+        elif operation == "mentor_add":
             if session.get(Mentor, data["mentor_id"]) is not None:
                 self.say(session, chat_id, "این حساب قبلاً ثبت شده است.")
                 return
@@ -224,3 +263,68 @@ class EducationAdminMixin:
                         GuardianLink.guardian_id == guardian_id).limit(1)) is None:
                     session.get(GuardianAccount, guardian_id).chat_id = None
             self.education_say(session, chat_id, "ثبت شد.", [[("بازگشت", data["back"])]])
+
+    def education_student_add_form(self, session, chat_id, state, data, text):
+        classroom_id = data["classroom_id"]
+        classroom = session.get(Classroom, classroom_id)
+        if classroom is None:
+            self.set_state(state)
+            self.say(session, chat_id, "کلاس پیدا نشد.")
+            return
+        national_id = data.get("national_id")
+        profile = {}
+        try:
+            if national_id is None:
+                national_id = excel.national_id(text)
+            else:
+                fields = text.splitlines()
+                name = " ".join(fields[0].split())
+                if len(fields) > 4 or not 0 < len(name) <= 200 or excel.INVALID_XLSX_TEXT.search(name):
+                    raise ValueError("نام معتبر (حداکثر ۲۰۰ نویسه) و حداکثر سه شماره تماس بفرستید.")
+                profile["full_name"] = name
+                for key, value in zip(excel.STUDENT_PHONE_FIELDS, fields[1:]):
+                    value = excel.normalize(value)
+                    profile[key] = excel.phone_number(value if value != "-" else "", optional=True)
+        except ValueError as error:
+            self.say(session, chat_id, str(error))
+            return
+        student = session.scalar(select(Student).where(Student.national_id == national_id))
+        if student is None and not profile:
+            self.education_form(session, chat_id, state, "student_add",
+                                "این کد ملی ثبت نشده است. نام و نام خانوادگی را بفرستید."
+                                "\nاختیاری، هرکدام در یک خط بعدی: شماره دانش‌آموز، پدر، مادر."
+                                "\nبرای رد کردن یک شماره از - استفاده کنید.",
+                                classroom_id=classroom_id, national_id=national_id)
+            return
+        if student is not None:
+            if session.get(Enrollment, (classroom_id, student.id)) is not None:
+                self.say(session, chat_id, "این دانش‌آموز قبلاً عضو کلاس است.")
+                return
+            profile = {}
+        name = student.full_name if student is not None else profile["full_name"]
+        note = "\nحساب دانش‌آموز غیرفعال است و غیرفعال باقی می‌ماند." if student is not None and not student.active else ""
+        self.education_preview(session, chat_id, state, "student_add",
+                               f"«{name}» با کد ملی {national_id} به «{classroom.title}» اضافه شود؟" + note,
+                               f"ed:roster:{classroom_id}:0", classroom_id=classroom_id,
+                               national_id=national_id, existing_id=student.id if student is not None else None,
+                               profile=profile)
+
+    def education_student_add_commit(self, session, chat_id, user_id, data):
+        classroom_id = data["classroom_id"]
+        if session.get(Classroom, classroom_id) is None:
+            self.say(session, chat_id, "کلاس پیدا نشد.")
+            return
+        national_id = data["national_id"]
+        student = session.scalar(select(Student).where(Student.national_id == national_id).with_for_update())
+        if (student.id if student is not None else None) != data["existing_id"]:
+            self.say(session, chat_id, "وضعیت دانش‌آموز تغییر کرده است؛ دوباره از منوی کلاس اقدام کنید.")
+            return
+        if student is None:
+            profile = data["profile"] | {"phone": data["profile"].get("phone") or ""}
+            student = Student(national_id=national_id, **profile)
+            session.add(student)
+            session.flush()
+        if session.get(Enrollment, (classroom_id, student.id)) is None:
+            session.add(Enrollment(classroom_id=classroom_id, student_id=student.id))
+            self.audit(session, user_id, "student_enroll_manual", classroom_id=classroom_id, student_id=student.id)
+        self.education_say(session, chat_id, "دانش‌آموز عضو کلاس است.", [[("فهرست دانش‌آموزان", data["back"])]])

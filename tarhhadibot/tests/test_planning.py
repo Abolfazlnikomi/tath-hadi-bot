@@ -1,15 +1,20 @@
 import base64
 import unittest
+from datetime import date, timedelta
 from io import BytesIO
+from unittest.mock import patch
+
+import jdatetime
 
 from openpyxl import load_workbook
-from sqlalchemy import create_engine, select
+from sqlalchemy import create_engine, inspect, select
 
 from schoolbot.config import Config
 from schoolbot.education_access import PERMISSIONS, valid_education_delivery
 from schoolbot.education_models import GuardianAccount, GuardianLink, Mentor, MentorClass
 from schoolbot.excel import ExcelError
-from schoolbot.models import Classroom, Enrollment, Outbox, Student
+from schoolbot.models import Classroom, Enrollment, Outbox, Student, utcnow
+from schoolbot.parent_meeting_models import MeetingSection, MentorMeetingStage, ParentMeeting
 from schoolbot.planning import PLAN_BUTTON
 from schoolbot.planning_excel import PLAN_SHEET, calendar_rows, plan_book, read_plan, save_book
 from schoolbot.planning_models import ClassPlan, Survey, SurveyTextReply, SurveyVote
@@ -189,6 +194,77 @@ class PlanningTests(unittest.TestCase):
         self.send(self.admin, callback=f"ed:perm:301:{self.first}:9:0")
         with self.runner.sessions() as session:
             self.assertFalse(valid_education_delivery(session, export, self.admin))
+
+    def test_week_navigation_across_jalali_year_and_global_switch(self):
+        saturday = date(2025, 3, 15)
+        days = []
+        for offset, title in [(-7, "جلسهٔ قبل"), (0, "جلسهٔ جاری ۱"), (6, "جلسهٔ جاری ۲"), (7, "جلسهٔ بعد")]:
+            jalali = jdatetime.date.fromgregorian(date=saturday + timedelta(days=offset))
+            row = [jalali.strftime("%Y/%m/%d"), "بهار" if jalali.month == 1 else "زمستان",
+                   "08:00", "12:00", title, "08:15-09:30", *[""] * 12]
+            days.append((jalali.year, row))
+        with self.runner.sessions.begin() as session:
+            session.get(MentorClass, (301, self.first)).permissions = PERMISSIONS["plan"][0]
+            for year in {year for year, _ in days}:
+                session.add(ClassPlan(classroom_id=self.first, year=year, revision=str(year),
+                                      days=[row for day_year, row in days if day_year == year]))
+        with patch("schoolbot.planning.today", return_value=(saturday + timedelta(days=3), "1403/12/28")):
+            self.send(301, callback=f"gp:list:{self.first}:0")
+            current = self.last(301)
+            self.assertIn("هفتهٔ آموزشی جاری", current.payload["text"])
+            self.assertIn("جلسهٔ جاری ۱", current.payload["text"])
+            self.assertIn("جلسهٔ جاری ۲", current.payload["text"])
+            self.assertNotIn("جلسهٔ بعد", current.payload["text"])
+            prev_week, next_week = (button["callback_data"] for button in
+                                    current.payload["reply_markup"]["inline_keyboard"][0])
+            self.send(301, callback=prev_week)
+            self.assertIn("جلسهٔ قبل", self.last(301).payload["text"])
+            self.send(301, callback=next_week)
+            self.assertIn("جلسهٔ بعد", self.last(301).payload["text"])
+            self.send(self.admin, callback="feature:plan:0")
+            self.send(301, callback=f"ed:class:{self.first}")
+            self.assertNotIn("gp:", str(self.last(301).payload.get("reply_markup")))
+            self.send(301, callback=next_week)
+            self.assertNotIn("جلسهٔ بعد", self.last(301).payload["text"])
+            with self.runner.sessions() as session:
+                self.assertFalse(valid_education_delivery(session, current, self.admin))
+            self.send(self.admin, callback="feature:plan:1")
+            self.send(301, callback=f"gp:week:{self.first}:0")
+            self.assertIn("جلسهٔ جاری ۲", self.last(301).payload["text"])
+
+    def test_old_mentor_meeting_foreign_key_is_removed_without_losing_response(self):
+        with self.runner.sessions.begin() as session:
+            section = MeetingSection(title="مربیان")
+            session.add(section)
+            session.flush()
+            meeting = ParentMeeting(section_id=section.id, topic="جلسه", location="کلاس", starts_at=utcnow())
+            session.add(meeting)
+            session.flush()
+            meeting_id = meeting.id
+        with self.runner.engine.begin() as connection:
+            connection.exec_driver_sql("PRAGMA foreign_keys = ON")
+            connection.exec_driver_sql("DROP TABLE mentor_meeting_stages")
+            connection.exec_driver_sql("""
+                CREATE TABLE mentor_meeting_stages (
+                    meeting_id INTEGER NOT NULL REFERENCES parent_meetings(id),
+                    revision INTEGER NOT NULL, mentor_id BIGINT NOT NULL REFERENCES mentors(user_id),
+                    stage VARCHAR(10) NOT NULL, response VARCHAR(3), responded_at DATETIME, delivered_at DATETIME,
+                    PRIMARY KEY (meeting_id, revision, mentor_id, stage)
+                )
+            """)
+            connection.exec_driver_sql(
+                "INSERT INTO mentor_meeting_stages (meeting_id, revision, mentor_id, stage, response) VALUES (?, 1, 301, 'initial', 'yes')",
+                (meeting_id,),
+            )
+        self.runner.initialize()
+        self.runner.initialize()
+        self.assertEqual([key["referred_table"] for key in
+                          inspect(self.runner.engine).get_foreign_keys("mentor_meeting_stages")], ["parent_meetings"])
+        self.send(self.admin, callback="ed:delmentor:301")
+        self.send(self.admin, callback=self.button(self.admin))
+        with self.runner.sessions() as session:
+            self.assertIsNone(session.get(Mentor, 301))
+            self.assertEqual(session.get(MentorMeetingStage, (meeting_id, 1, 301, "initial")).response, "yes")
 
     def test_surveys_audience_vote_privacy_and_excel(self):
         self.send(self.admin, text=SURVEY_ADMIN_BUTTON)

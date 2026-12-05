@@ -396,7 +396,8 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
             self.education_guardian_command(session, chat_id, user_id, text == "/family")
             return
         if admin and text in (PLAN_BUTTON, "/gantt"):
-            self.plan_classes(session, chat_id, state, 0)
+            if self.allow(session, chat_id, ["plan"]):
+                self.plan_classes(session, chat_id, state, 0)
             return
         if text in (SURVEY_BUTTON, "/polls") or (admin and text == SURVEY_ADMIN_BUTTON):
             self.set_state(state)
@@ -480,7 +481,10 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
             self.education_message(session, chat_id, user_id, state, admin, text)
             return
         if admin and state.data.get("mode", "").startswith("plan_"):
-            self.plan_message(session, chat_id, user_id, state, message, text)
+            if self.allow(session, chat_id, ["plan"]):
+                self.plan_message(session, chat_id, user_id, state, message, text)
+            else:
+                self.set_state(state)
             return
         if state.data.get("mode") == "survey_response":
             self.survey_text_response(session, chat_id, user_id, state, text)
@@ -850,6 +854,7 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
             [("📍 ویرایش مکان/آدرس", f"edit_location:{identifier}")],
             [("نفرات جدید", f"template:students:{identifier}"), ("لیست فعلی", f"export:students:{identifier}")],
             [("بارگذاری دانش‌آموز", f"upload:students:{identifier}")],
+            [("➕ افزودن دستی دانش‌آموز", f"ed:addstudent:{identifier}")] if enabled(session, "students") else [],
             [("اکسل حضور و غیاب امروز", f"export:attendance:{identifier}")],
             [("بارگذاری حضور و غیاب", f"upload:attendance:{identifier}")],
             [("حضور و غیاب امروز", f"ed:roll:{identifier}"), ("منوی حضور و غیاب", f"ed:attendance:{identifier}:0")]
@@ -1235,6 +1240,10 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
             if feature == "student_homework" and value == "0":
                 session.execute(update(Conversation).where(
                     Conversation.data["mode"].as_string().in_(("student_homework_form", "student_homework_confirm")),
+                ).values(data={}))
+            elif feature == "plan" and value == "0":
+                session.execute(update(Conversation).where(
+                    Conversation.data["mode"].as_string().in_(("plan_pick", "plan_year", "plan_upload", "plan_confirm")),
                 ).values(data={}))
             self.feature_menu(session, chat_id)
             self.home(session, chat_id, True, user_id)

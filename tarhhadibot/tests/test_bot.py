@@ -22,7 +22,7 @@ from schoolbot.education_models import (
 )
 from schoolbot.features import COINS_ADMIN_BUTTON, COINS_STUDENT_BUTTON, CONSULTATION_BUTTON, DISCOUNTS_ADMIN_BUTTON, REMINDER_BUTTON
 from schoolbot.features import CONTACT_BUTTON, HOMEWORK_BUTTON, MY_CLASSES_BUTTON
-from schoolbot.parent_meeting_models import MeetingSection, ParentMeeting, ParentMeetingClass
+from schoolbot.parent_meeting_models import MeetingSection, MentorMeetingStage, ParentMeeting, ParentMeetingClass
 from schoolbot.parent_meetings import local_time
 from schoolbot.reminders import PHOTO_LIMIT, SmartReminder
 from schoolbot.models import (
@@ -364,6 +364,62 @@ class BotTests(unittest.TestCase):
             session.add(MentorClass(mentor_id=mentor, classroom_id=self.class_id,
                                     permissions=sum(PERMISSIONS[key][0] for key in permissions)))
             return other.id
+
+    def test_delete_mentor_preserves_educational_and_meeting_history(self):
+        other = self.educational_fixture(permissions=("reports",))
+        self.callback(f"ed:reportnew:{self.class_id}", user=41)
+        self.message("موضوع\nحضور\nفعالیت\nاقدام بعدی", user=41)
+        self.confirm_education(41)
+        with self.sessions.begin() as session:
+            session.add(MentorClass(mentor_id=41, classroom_id=other))
+            session.add(MentorRegistration(national_id="1234567890", name="مربی", phone="09123456789", user_id=41))
+            section = MeetingSection(title="مربیان")
+            session.add(section)
+            session.flush()
+            meeting = ParentMeeting(section_id=section.id, topic="جلسه", location="کلاس", starts_at=utcnow())
+            session.add(meeting)
+            session.flush()
+            meeting_id = meeting.id
+            session.add(MentorMeetingStage(mentor_id=41, meeting_id=meeting_id, revision=1, stage="initial",
+                                           response="yes", responded_at=utcnow()))
+        self.callback("ed:delmentor:41", user=41)
+        self.callback("ed:delmentor:41")
+        with self.sessions() as session:
+            self.assertIsNotNone(session.get(Mentor, 41))
+        confirm = self.confirm_education()
+        self.callback(confirm)
+        self.callback(f"ed:reportnew:{self.class_id}", user=41)
+        with self.sessions() as session:
+            self.assertIsNone(session.get(Mentor, 41))
+            self.assertIsNone(session.get(MentorRegistration, "1234567890"))
+            self.assertIsNone(session.get(MentorClass, (41, self.class_id)))
+            self.assertIsNone(session.get(MentorClass, (41, other)))
+            self.assertEqual(session.get(Conversation, 41).data, {})
+            self.assertEqual(session.scalars(select(SessionReport.actor_id)).one(), 41)
+            self.assertEqual(session.get(MentorMeetingStage, (meeting_id, 1, 41, "initial")).response, "yes")
+
+    def test_manual_enrollment_without_excel_and_existing_profile_is_unchanged(self):
+        other = self.educational_fixture()
+        owner = self.config.admin_id
+        self.callback("feature:excel:0")
+        self.callback(f"ed:addstudent:{self.class_id}")
+        self.message("۰۰۱۲۳۴۵۶۸۰", user=owner)
+        self.message("دانش‌آموز جدید\n-\n۰۹۱۲۳۴۵۶۷۸۱", user=owner)
+        confirm = self.confirm_education()
+        self.callback(confirm)
+        self.callback(f"ed:addstudent:{other}")
+        self.message("0012345678", user=owner)
+        self.confirm_education()
+        self.callback(f"ed:addstudent:{other}", user=41)
+        self.message("0012345681", user=41)
+        with self.sessions() as session:
+            student = session.scalar(select(Student).where(Student.national_id == "0012345680"))
+            self.assertEqual((student.full_name, student.phone, student.father_phone),
+                             ("دانش‌آموز جدید", "", "09123456781"))
+            self.assertIsNotNone(session.get(Enrollment, (self.class_id, student.id)))
+            self.assertIsNotNone(session.get(Enrollment, (other, self.student_id)))
+            self.assertEqual(session.get(Student, self.student_id).phone, "09123456789")
+            self.assertIsNone(session.scalar(select(Student.id).where(Student.national_id == "0012345681")))
 
     def test_attendance_staff_gets_only_assigned_attendance_and_read_only_contacts(self):
         owner = self.config.admin_id
@@ -953,6 +1009,11 @@ class BotTests(unittest.TestCase):
         self.assertIn("ثبت نشده", self.latest_text())
         self.message("/family", user=50)
         self.message("/family", user=51)
+        self.callback(f"ed:class:{self.class_id}", user=41)
+        with self.sessions() as session:
+            menu = session.scalars(select(Outbox).where(Outbox.method == "sendMessage").order_by(Outbox.id.desc())).first()
+            self.assertIn("پیام به ولی", str(menu.payload["reply_markup"]))
+        self.callback(f"ed:family:{self.class_id}:0", user=41)
         self.callback(f"ed:familymsg:{self.class_id}:0", user=41)
         self.message("پیام گروهی کلاس", user=41)
         self.assertIn("ارسال به 1 حساب", self.latest_text())

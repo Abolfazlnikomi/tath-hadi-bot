@@ -15,7 +15,7 @@ PERMISSIONS = {
     "reports": (2, "گزارش جلسه"),
     "attendance": (4, "حضور و غیاب و پیگیری"),
     "homework": (8, "تکلیف هفته"),
-    "family": (16, "شماره تماس ولی"),
+    "family": (16, "پیام به ولی و شماره تماس"),
     "coins": (32, "ثبت سکه‌های هادی"),
     "consultation": (64, "مشاوره و گزارش نوبت‌ها"),
     "behavior": (128, "ثبت رفتار دانش‌آموز"),
@@ -104,7 +104,7 @@ def valid_education_delivery(session, message, owner_id):
     if parts[0] == "edview":
         _, actor_id, classroom_id, feature, student_id, _ = parts
         feature_flags = {"attendance": "attendance", "attendance_phone": "attendance", "behavior": "behavior", "early": "early",
-                         "week": "attendance_history", "xlsx": "excel"}
+                         "week": "attendance_history", "xlsx": "excel", "plan": "plan"}
         keys = feature.split("+")
         return ("early" not in keys or enabled(session, "attendance")) and all(
             enabled(session, feature_flags[key]) for key in keys if key in feature_flags

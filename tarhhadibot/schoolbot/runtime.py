@@ -19,6 +19,7 @@ from .features import enabled
 from .meetings import schedule_reminders, valid_delivery
 from .models import Base, Conversation, Inbox, LoginThrottle, Outbox, Setting, utcnow
 from .parent_meetings import parent_delivery_stage, schedule_parent_meetings
+from .parent_meeting_models import migrate_mentor_meeting_history
 from .preferences import is_admin
 from .reminders import valid_reminder_delivery
 from .service import discount_delivery_records
@@ -78,6 +79,7 @@ class Runner:
             for table in ("meeting_invites", "parent_meeting_stages", "mentor_meeting_stages"):
                 if "response_reason" not in {column["name"] for column in inspect(connection).get_columns(table)}:
                     connection.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN response_reason VARCHAR(600)")
+            migrate_mentor_meeting_history(connection)
             award_columns = {column["name"] for column in inspect(connection).get_columns("coin_awards")}
             if "negative" not in award_columns:
                 connection.exec_driver_sql("ALTER TABLE coin_awards ADD COLUMN negative BOOLEAN NOT NULL DEFAULT FALSE")

@@ -1,6 +1,9 @@
 import base64
 import secrets
 from collections import Counter
+from datetime import date, timedelta
+
+import jdatetime
 
 from sqlalchemy import select
 
@@ -8,12 +11,31 @@ from .api import BaleError
 from .education_access import ID_MAX, class_access, identifiers
 from .excel import ExcelError, normalize, today
 from .education_models import MentorClass
+from .features import PLAN_BUTTON
 from .models import Classroom, Outbox
 from .planning_excel import ACTIVITIES, HEADERS, SEASONS, plan_book, read_plan
 from .planning_models import ClassPlan
 
 
-PLAN_BUTTON = "📊 گانت‌چارت کلاس"
+def plan_day_text(day):
+    lines = [f"{day[0]} | {day[1]}", f"زمان کلی: {day[2]} تا {day[3]}"]
+    for title_col, time_col, _ in ACTIVITIES:
+        if day[time_col]:
+            line = f"{HEADERS[title_col]}: {day[title_col]} | {day[time_col]}"
+            if title_col in (4, 9, 12) and day[time_col + 1]:
+                line += f" | درس: {day[time_col + 1]}"
+            lines.append(line)
+    if day[-1]:
+        lines.append(f"یادداشت: {day[-1]}")
+    return "\n".join(lines)
+
+
+def week_start(day):
+    return day - timedelta(days=(day.weekday() + 2) % 7)
+
+
+FIRST_WEEK = week_start(jdatetime.date(1300, 1, 1).togregorian())
+LAST_WEEK = week_start(jdatetime.date(1601, 1, 1).togregorian() - timedelta(days=1))
 
 
 class PlanningMixin:
@@ -68,6 +90,8 @@ class PlanningMixin:
             self.say(session, chat_id, f"سال شمسی گانت‌چارت را وارد کنید (مثلاً {today()[1][:4]}).")
 
     def plan_callback(self, session, chat_id, user_id, state, admin, payload):
+        if not self.allow(session, chat_id, ["plan"]):
+            return
         _, action, *args = payload.split(":")
         if action in ("batch", "toggle", "page", "batchall", "batchnext"):
             if admin and self.allow(session, chat_id, ["excel"]):
@@ -84,7 +108,8 @@ class PlanningMixin:
             else:
                 self.plan_confirm(session, chat_id, user_id, state)
             return
-        routes = {"classes": (ID_MAX,), "list": (ID_MAX, ID_MAX), "new": (ID_MAX,),
+        routes = {"classes": (ID_MAX,), "list": (ID_MAX, ID_MAX), "years": (ID_MAX, ID_MAX), "new": (ID_MAX,),
+                  "week": (ID_MAX, LAST_WEEK.toordinal()),
                   "view": (ID_MAX, 1600), "season": (ID_MAX, 1600, 3, ID_MAX),
                   "edit": (ID_MAX, 1600), "export": (ID_MAX, 1600)}
         values = identifiers(args, *routes[action]) if action in routes else None
@@ -103,13 +128,23 @@ class PlanningMixin:
         classroom = session.get(Classroom, classroom_id)
         self.set_state(state)
         scope = (user_id, classroom_id, "plan", 0)
-        if action == "list":
+        if action == "week" or (action == "list" and not admin):
+            current = week_start(today()[0])
+            ordinal = values[1] if action == "week" else 0
+            if ordinal and ordinal < FIRST_WEEK.toordinal():
+                return
+            start = date.fromordinal(ordinal) if ordinal else current
+            if FIRST_WEEK <= start <= LAST_WEEK and start == week_start(start):
+                self.plan_week(session, chat_id, classroom, start, current, scope, admin)
+            return
+        if action in ("list", "years"):
             self.education_page(session, chat_id, select(ClassPlan).where(ClassPlan.classroom_id == classroom_id)
-                                .order_by(ClassPlan.year.desc()), values[1], f"gp:list:{classroom_id}",
+                                .order_by(ClassPlan.year.desc()), values[1], f"gp:{action}:{classroom_id}",
                                 f"گانت‌چارت | {classroom.title}",
                                 lambda plan: (f"سال {plan.year}", f"gp:view:{classroom_id}:{plan.year}"),
                                 ([("دریافت قالب و ثبت برنامه", f"gp:new:{classroom_id}")] if admin else [])
-                                + [("بازگشت به کلاس", f"ed:class:{classroom_id}")], scope)
+                                + [("برنامهٔ هفتهٔ جاری", f"gp:week:{classroom_id}:0"),
+                                   ("بازگشت به کلاس", f"ed:class:{classroom_id}")], scope)
             return
         if action == "new":
             if self.allow(session, chat_id, ["excel"]):
@@ -128,12 +163,13 @@ class PlanningMixin:
                 self.plan_document(session, chat_id, user_id, classroom, year, plan.days)
         elif action == "view":
             counts = Counter(day[1] for day in plan.days)
-            rows = [[(f"{season} ({counts[season]} روز)", f"gp:season:{classroom_id}:{year}:{index}:0")]
-                    for index, season in enumerate(SEASONS)]
+            rows = [[("برنامهٔ هفتهٔ جاری", f"gp:week:{classroom_id}:0")]]
+            rows += [[(f"{season} ({counts[season]} روز)", f"gp:season:{classroom_id}:{year}:{index}:0")]
+                     for index, season in enumerate(SEASONS)]
             rows.append([("دانلود اکسل و نمودار", f"gp:export:{classroom_id}:{year}")])
             if admin:
                 rows.append([("دریافت فایل برای ویرایش", f"gp:edit:{classroom_id}:{year}")])
-            rows.append([("بازگشت", f"gp:list:{classroom_id}:0")])
+            rows.append([("بازگشت به سال‌ها", f"gp:years:{classroom_id}:0")])
             self.education_say(session, chat_id, f"{classroom.title} | برنامهٔ سال {year}", rows, scope)
         elif action == "season":
             season_index, page = values[2:]
@@ -143,16 +179,6 @@ class PlanningMixin:
             rows = [[("بازگشت به فصل‌ها", f"gp:view:{classroom_id}:{year}")]]
             if page < len(days):
                 day = days[page]
-                lines = [f"{classroom.title} | {season} | {day[0]} ({page + 1} از {len(days)})",
-                         f"زمان کلی: {day[2]} تا {day[3]}"]
-                for title_col, time_col, _ in ACTIVITIES:
-                    if day[time_col]:
-                        line = f"{HEADERS[title_col]}: {day[title_col]} | {day[time_col]}"
-                        if title_col in (4, 9, 12) and day[time_col + 1]:
-                            line += f" | درس: {day[time_col + 1]}"
-                        lines.append(line)
-                if day[-1]:
-                    lines.append(f"یادداشت: {day[-1]}")
                 navigation = []
                 if page:
                     navigation.append(("روز قبلی", f"{prefix}:{page - 1}"))
@@ -160,10 +186,36 @@ class PlanningMixin:
                     navigation.append(("روز بعدی", f"{prefix}:{page + 1}"))
                 if navigation:
                     rows.insert(0, navigation)
-                message = "\n".join(lines)
+                message = f"{classroom.title} | روز {page + 1} از {len(days)}\n{plan_day_text(day)}"
             else:
                 message = f"{season} | روزی برای نمایش نیست."
             self.education_say(session, chat_id, message, rows, scope)
+
+    def plan_week(self, session, chat_id, classroom, start, current, scope, admin):
+        end = start + timedelta(days=6)
+        jalali_start, jalali_end = (jdatetime.date.fromgregorian(date=day) for day in (start, end))
+        first, last = (day.strftime("%Y/%m/%d") for day in (jalali_start, jalali_end))
+        days = []
+        for year in range(jalali_start.year, jalali_end.year + 1):
+            plan = session.get(ClassPlan, (classroom.id, year))
+            if plan is not None:
+                days.extend(day for day in plan.days if first <= day[0] <= last)
+        prefix = f"gp:week:{classroom.id}"
+        navigation = []
+        if start > FIRST_WEEK:
+            navigation.append(("هفتهٔ قبل", f"{prefix}:{start.toordinal() - 7}"))
+        if start < LAST_WEEK:
+            navigation.append(("هفتهٔ بعد", f"{prefix}:{start.toordinal() + 7}"))
+        rows = [navigation]
+        if start != current:
+            rows.append([("بازگشت به هفتهٔ جاری", f"{prefix}:0")])
+        if not admin:
+            rows.append([("برنامه‌های سالانه", f"gp:years:{classroom.id}:0")])
+        rows.append([("بازگشت", f"gp:list:{classroom.id}:0" if admin else f"ed:class:{classroom.id}")])
+        label = "هفتهٔ آموزشی جاری" if start == current else "هفتهٔ آموزشی"
+        details = "\n\n".join(plan_day_text(day) for day in sorted(days, key=lambda day: day[0]))
+        self.education_say(session, chat_id, f"{classroom.title} | {label}\nشنبه {first} تا جمعه {last}\n\n"
+                           + (details or "برای این هفته برنامه‌ای ثبت نشده است."), rows, scope)
 
     def plan_document(self, session, chat_id, user_id, classroom, year, days=()):
         content = plan_book(classroom.id, classroom.title, year, days)
@@ -283,7 +335,7 @@ class PlanningMixin:
             for mentor_id in mentors:
                 if class_access(session, self.config.admin_id, mentor_id, room.id, "plan"):
                     self.education_say(session, mentor_id, f"برنامهٔ سال {year} کلاس «{room.title}» منتشر شد.",
-                                       [[("مشاهده برنامه", f"gp:view:{room.id}:{year}")]],
+                                       [[("مشاهدهٔ برنامهٔ هفتهٔ جاری", f"gp:week:{room.id}:0")]],
                                        (mentor_id, room.id, "plan", 0))
         self.audit(session, user_id, "class_plan_batch_saved", classroom_ids=targets, year=year)
         self.say(session, chat_id, f"گانت‌چارت در {len(targets)} کلاس ثبت شد و به مربیان مجاز اطلاع داده شد.")

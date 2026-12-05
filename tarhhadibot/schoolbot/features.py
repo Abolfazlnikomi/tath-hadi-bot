@@ -14,6 +14,7 @@ MY_MEETINGS_BUTTON = "📅 جلسات من"
 SURVEY_BUTTON = "🗳 نظرسنجی‌ها"
 SURVEY_ADMIN_BUTTON = "🗳 مدیریت نظرسنجی"
 HOMEWORK_BUTTON = "📚 تکالیف من"
+PLAN_BUTTON = "📊 گانت‌چارت کلاس"
 
 
 FEATURES = {
@@ -37,6 +38,7 @@ FEATURES = {
     "early": "ثبت زود رفتن",
     "attendance_history": "حضور و غیاب و غایبان هفته قبل",
     "attendance_staff": "دسترسی مسئولان حضور و غیاب",
+    "plan": "گانت‌چارت کلاس",
 }
 
 TEXT_FEATURES = {
@@ -63,6 +65,7 @@ TEXT_FEATURES = {
     STUDENT_MEETING_BUTTON: "my_meetings",
     SURVEY_BUTTON: "surveys",
     SURVEY_ADMIN_BUTTON: "surveys",
+    PLAN_BUTTON: "plan",
 }
 
 
