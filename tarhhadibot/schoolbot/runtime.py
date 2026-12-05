@@ -98,8 +98,14 @@ class Runner:
                     connection.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN first_sent_at {timestamp}")
             if "late_seconds" not in attendance_columns:
                 connection.exec_driver_sql("ALTER TABLE attendance ADD COLUMN late_seconds INTEGER")
-            if "attendance_only" not in {column["name"] for column in inspect(connection).get_columns("mentors")}:
+            mentor_columns = {column["name"] for column in inspect(connection).get_columns("mentors")}
+            if "attendance_only" not in mentor_columns:
                 connection.exec_driver_sql("ALTER TABLE mentors ADD COLUMN attendance_only BOOLEAN NOT NULL DEFAULT FALSE")
+            if "first_login_at" not in mentor_columns:
+                connection.exec_driver_sql(f"ALTER TABLE mentors ADD COLUMN first_login_at {timestamp}")
+            registration_columns = {column["name"] for column in inspect(connection).get_columns("mentor_registrations")}
+            if "full_access" not in registration_columns:
+                connection.exec_driver_sql("ALTER TABLE mentor_registrations ADD COLUMN full_access BOOLEAN NOT NULL DEFAULT FALSE")
             with self.sessions(bind=connection) as session, session.begin():
                 version = session.get(Setting, "schema_version")
                 if version is None:

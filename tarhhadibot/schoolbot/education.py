@@ -6,8 +6,8 @@ from sqlalchemy import select
 
 from . import excel
 from .education_access import (
-    ID_MAX, PERMISSIONS, active_member, class_access, class_member, class_students, family_recipients,
-    identifiers, mentor_active,
+    FULL_ACCESS_LABEL, ID_MAX, PERMISSIONS, active_member, class_access, class_member, class_students,
+    family_recipients, identifiers, mentor_active, record_mentor_entry,
 )
 from .education_admin import ADMIN_ROUTES, EducationAdminMixin
 from .education_attendance import ATTENDANCE_ROUTES, EducationAttendanceMixin
@@ -20,7 +20,8 @@ from .planning import PLAN_BUTTON
 
 
 PAGE_SIZE = 8
-ADMIN_OPERATIONS = {"mentor_add", "mentor_register", "mentor_delete", "assign", "guardian_add", "guardian_remove", "student_add"}
+ADMIN_OPERATIONS = {"mentor_add", "mentor_register", "mentor_delete", "mentor_fullaccess", "assign",
+                    "guardian_add", "guardian_remove", "student_add"}
 ROUTES = {
     "class": (None, 1), "roster": ("roster", 2), "student": ("roster", 2),
     "reports": ("reports", 2), "report": ("reports", 2), "reportnew": ("reports", 1),
@@ -91,12 +92,15 @@ class EducationMixin(EducationAdminMixin, EducationAttendanceMixin, EducationHom
         self.set_state(state, mode="education_form", operation=operation, **fields)
         self.education_say(session, chat_id, prompt, [[("لغو", "ed:cancel")]], self._education_scope(state, operation, fields))
 
-    def education_preview(self, session, chat_id, state, operation, prompt, back, *, label="تأیید", edit=None, **fields):
+    def education_preview(self, session, chat_id, state, operation, prompt, back, *, label="تأیید", edit=None,
+                          offer_full_access=False, **fields):
         nonce = secrets.token_hex(8)
         self.set_state(state, mode="education_confirm", operation=operation, nonce=nonce, back=back, **fields)
         rows = [[(label, f"ed:confirm:{nonce}"), ("لغو", f"ed:cancel:{nonce}")]]
         if edit:
             rows.append([(edit[0], f"{edit[1]}:{nonce}")])
+        if offer_full_access:
+            rows.append([(f"ثبت با {FULL_ACCESS_LABEL}", f"ed:fullcreate:{nonce}")])
         self.education_say(session, chat_id, prompt, rows,
                            self._education_scope(state, operation, fields))
 
@@ -123,6 +127,7 @@ class EducationMixin(EducationAdminMixin, EducationAttendanceMixin, EducationHom
         self.set_state(state)
         query = select(Classroom).order_by(Classroom.id)
         if not admin:
+            record_mentor_entry(session, user_id)
             query = query.join(MentorClass).where(MentorClass.mentor_id == user_id)
         controls = [("مدیریت مربیان", "ed:manage:0")] if admin else []
         if admin and enabled(session, "attendance") and enabled(session, "attendance_history"):
@@ -183,19 +188,25 @@ class EducationMixin(EducationAdminMixin, EducationAttendanceMixin, EducationHom
                 self.set_state(state)
                 self.say(session, chat_id, "عملیات لغو شد.")
             return
-        if action in ("confirm", "rollpage", "rollmark", "rollreview", "rolledit"):
+        if action in ("confirm", "fullcreate", "rollpage", "rollmark", "rollreview", "rolledit"):
             pending = state.data
-            expected = "education_confirm" if action in ("confirm", "rolledit") else "education_roll"
+            expected = "education_confirm" if action in ("confirm", "fullcreate", "rolledit") else "education_roll"
             if not args or pending.get("mode") != expected or args[0] != pending.get("nonce"):
                 self.say(session, chat_id, "این درخواست منقضی شده یا قبلاً انجام شده است.")
                 return
             if not self.education_state_access(session, chat_id, user_id, admin, pending):
                 self.set_state(state)
                 return
-            if action == "confirm" and len(args) == 1:
+            if action in ("confirm", "fullcreate"):
+                if len(args) != 1:
+                    return
+                if action == "fullcreate":
+                    if pending["operation"] not in ("mentor_register", "mentor_add") or pending.get("attendance_only"):
+                        return
+                    pending = pending | {"full_access": True}
                 self.set_state(state)
                 self.education_commit(session, chat_id, user_id, state, pending)
-            elif action != "confirm" and (action != "rolledit" or pending["operation"] == "roll"):
+            elif action != "rolledit" or pending["operation"] == "roll":
                 self.education_roll_action(session, chat_id, user_id, state, action, args[1:])
             return
         if action not in ROUTES:
@@ -204,6 +215,8 @@ class EducationMixin(EducationAdminMixin, EducationAttendanceMixin, EducationHom
         values = identifiers(args, *([ID_MAX] * count))
         if values is None or not self.education_allowed(session, chat_id, user_id, values[0], feature):
             return
+        if not admin:
+            record_mentor_entry(session, user_id)
         self.set_state(state)
         classroom = session.get(Classroom, values[0])
         classroom_id = classroom.id

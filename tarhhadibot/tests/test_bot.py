@@ -15,7 +15,9 @@ from schoolbot.bot import REFRESH_BUTTON
 from schoolbot.config import Config
 from schoolbot.consultation_models import Consultation, ConsultationBooking, ConsultationFamilyClaim, ConsultationSlot
 from schoolbot.consultations import parse_consultation_slots
-from schoolbot.education_access import ATTENDANCE_STAFF_BUTTON, MENTOR_ADMIN, MENTOR_PANEL, PERMISSIONS
+from schoolbot.education_access import (
+    ALL_MENTOR_PERMISSIONS, ATTENDANCE_STAFF_BUTTON, FULL_ACCESS_LABEL, MENTOR_ADMIN, MENTOR_PANEL, PERMISSIONS,
+)
 from schoolbot.education_models import (
     AbsenceFollowup, FamilyMessage, GuardianAccount, GuardianLink, Homework, HomeworkSubmission, Mentor, MentorClass,
     MentorRegistration, SessionReport, StudentObservation,
@@ -835,6 +837,98 @@ class BotTests(unittest.TestCase):
         with self.sessions() as session:
             registration = session.get(MentorRegistration, "0012345679")
             self.assertEqual((registration.name, registration.phone), ("احمدی", "09123456789"))
+
+    def test_mentor_full_access_at_creation_by_id_preserves_role_and_class_controls(self):
+        owner = self.config.admin_id
+        with self.sessions.begin() as session:
+            session.add(Classroom(title="علوم"))
+        self.callback("ed:addbyid")
+        self.message("مربی کامل\n41", user=owner)
+        self.assertIn(f"ثبت با {FULL_ACCESS_LABEL}", self.button_texts(self.last_payload_for(owner)))
+        action = f"ed:fullcreate:{self.current_nonce()}"
+        self.callback(action, user=41)
+        self.callback(action)
+        self.callback(action)
+        with self.sessions.begin() as session:
+            mentor = session.get(Mentor, 41)
+            self.assertIsNone(mentor.first_login_at)
+            assignments = session.scalars(select(MentorClass).where(MentorClass.mentor_id == 41)).all()
+            self.assertEqual([item.permissions for item in assignments], [ALL_MENTOR_PERMISSIONS] * 2)
+            new_class = Classroom(title="کلاس جدید")
+            session.add(new_class)
+            session.flush()
+            new_class_id = new_class.id
+        self.callback(f"ed:unassign:41:{self.class_id}")
+        with self.sessions() as session:
+            self.assertIsNone(session.get(MentorClass, (41, new_class_id)))
+            self.assertIsNone(session.get(MentorClass, (41, self.class_id)))
+        self.callback("ed:fullaccess:41")
+        self.confirm_education()
+        with self.sessions() as session:
+            self.assertEqual(session.get(MentorClass, (41, new_class_id)).permissions, ALL_MENTOR_PERMISSIONS)
+        self.callback("ed:addattendance")
+        self.message("مسئول حضور\n42", user=owner)
+        self.assertNotIn(f"ثبت با {FULL_ACCESS_LABEL}", self.button_texts(self.last_payload_for(owner)))
+        self.callback(f"ed:fullcreate:{self.current_nonce()}")
+        self.confirm_education()
+        self.callback("ed:fullaccess:42")
+        with self.sessions() as session:
+            self.assertTrue(session.get(Mentor, 42).attendance_only)
+            self.assertIsNone(session.get(MentorClass, (42, self.class_id)))
+
+    def test_pending_mentor_full_access_applies_only_after_successful_login(self):
+        owner = self.config.admin_id
+        self.callback("ed:add")
+        self.message("مربی دستی\n0012345679\n09123456789", user=owner)
+        self.callback(f"ed:fullcreate:{self.current_nonce()}")
+        self.callback("ed:uploadmentor")
+        self.api.content = excel.workbook("mentors", [("مربی اکسل", "0012345680", "09333333333")])
+        self.message(user=owner, document={"file_id": "fixture"})
+        self.callback(f"mi:{self.current_nonce()}:full")
+        self.message("0012345679", user=41)
+        self.message("09111111111", user=41)
+        with self.sessions() as session:
+            self.assertIsNone(session.get(Mentor, 41))
+            self.assertTrue(session.get(MentorRegistration, "0012345679").full_access)
+        self.message("09123456789", user=41)
+        self.message("0012345680", user=42)
+        self.message("09333333333", user=42)
+        with self.sessions() as session:
+            for user in (41, 42):
+                self.assertIsNotNone(session.get(Mentor, user).first_login_at)
+                self.assertEqual(session.get(MentorClass, (user, self.class_id)).permissions, ALL_MENTOR_PERMISSIONS)
+
+    def test_mentor_login_report_combines_pending_and_linked_accounts(self):
+        self.message("/id", user=41)
+        with self.sessions.begin() as session:
+            session.add_all([Mentor(user_id=41, name="مربی با شناسه"), Mentor(user_id=42, name="مربی متصل قدیمی")])
+            session.flush()
+            session.add_all([
+                MentorRegistration(national_id="0012345679", name="مربی در انتظار", phone="09123456789"),
+                MentorRegistration(national_id="0012345680", name="مربی متصل قدیمی", phone="09333333333", user_id=42),
+            ])
+        self.callback("ed:pendingmentors:0")
+        report = self.latest_text()
+        self.assertIn("تعداد: 2", report)
+        self.assertIn("مربی در انتظار", report)
+        self.assertIn("مربی با شناسه", report)
+        self.assertNotIn("مربی متصل قدیمی", report)
+        self.assertNotIn("0012345679", report)
+        self.assertNotIn("09123456789", report)
+        self.callback("ed:enteredmentors:0", user=41)
+        self.assertIn("فقط ادمین", self.latest_text())
+        self.message("/id", user=41)
+        self.message("/start", user=41, chat_type="group")
+        with self.sessions() as session:
+            self.assertIsNone(session.get(Mentor, 41).first_login_at)
+        self.message("/start", user=41)
+        self.callback("ed:enteredmentors:0")
+        self.assertIn("تعداد: 2", self.latest_text())
+        self.assertIn("مربی با شناسه", self.latest_text())
+        self.assertIn("مربی متصل قدیمی", self.latest_text())
+        self.callback("ed:pendingmentors:0")
+        self.assertIn("تعداد: 1", self.latest_text())
+        self.assertNotIn("مربی با شناسه", self.latest_text())
 
     def test_mentor_phone_attempts_are_limited_across_restarts(self):
         with self.sessions.begin() as session:

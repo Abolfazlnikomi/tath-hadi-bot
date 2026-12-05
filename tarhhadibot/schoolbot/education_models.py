@@ -1,6 +1,6 @@
 from datetime import date, datetime
 
-from sqlalchemy import BigInteger, Boolean, Date, DateTime, ForeignKey, Index, Integer, String, Text
+from sqlalchemy import BigInteger, Boolean, Date, DateTime, ForeignKey, Index, Integer, String, Text, false
 from sqlalchemy.orm import Mapped, mapped_column
 
 from .models import Base, utcnow
@@ -12,6 +12,7 @@ class Mentor(Base):
     name: Mapped[str] = mapped_column(String(100))
     active: Mapped[bool] = mapped_column(Boolean, default=True)
     attendance_only: Mapped[bool] = mapped_column(Boolean, default=False)
+    first_login_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class MentorClass(Base):
@@ -28,6 +29,7 @@ class MentorRegistration(Base):
     phone: Mapped[str] = mapped_column(String(20))
     activation_hash: Mapped[str | None] = mapped_column(String(64))
     user_id: Mapped[int | None] = mapped_column(ForeignKey("mentors.user_id"), unique=True)
+    full_access: Mapped[bool] = mapped_column(Boolean, server_default=false())
 
 
 class SessionReport(Base):

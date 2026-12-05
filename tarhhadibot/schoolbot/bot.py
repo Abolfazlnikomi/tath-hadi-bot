@@ -13,6 +13,7 @@ from .consultations import ConsultationsMixin
 from .education import EducationMixin
 from .education_access import (
     ATTENDANCE_STAFF_BUTTON, ID_MAX, MENTOR_ADMIN, MENTOR_PANEL, attendance_only, bound_student, identifiers, mentor_active,
+    record_mentor_entry,
 )
 from .education_models import GuardianAccount, MentorRegistration
 from .features import (
@@ -158,6 +159,7 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
             self.home(session, chat_id, True, user_id)
         elif attendance_staff:
             if mentor_active(session, user_id):
+                record_mentor_entry(session, user_id)
                 self.say(session, chat_id, "برای انتخاب کلاس، پنل حضور و غیاب را باز کنید.",
                          self.mentor_menu(session, user_id))
             else:
@@ -169,6 +171,7 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
         elif bound_student(session, user_id, chat_id) is not None:
             self.home(session, chat_id, False, user_id)
         elif mentor_active(session, user_id):
+            record_mentor_entry(session, user_id)
             self.say(session, chat_id, "برای مشاهده کلاس‌ها، پنل خودتان را باز کنید.", self.mentor_menu(session, user_id))
         else:
             self.say(session, chat_id, STUDENT_ID_PROMPT, {"remove_keyboard": True})
@@ -377,6 +380,8 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
             elif text in (ATTENDANCE_STAFF_BUTTON, MENTOR_PANEL, "/attendance"):
                 self.education_classes(session, chat_id, user_id, state, False)
             elif text in ("/start", "/cancel", "لغو", "منوی اصلی"):
+                if text == "/start":
+                    record_mentor_entry(session, user_id)
                 self.set_state(state)
                 self.say(session, chat_id, "برای انتخاب کلاس، پنل حضور و غیاب را باز کنید.", self.mentor_menu(session, user_id))
             elif state.data.get("mode", "").startswith("education_"):
@@ -468,6 +473,8 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
             self.student_homework_callback(session, chat_id, user_id, state, "hw:list:0")
             return
         if mentor and text in ("/start", "/cancel", "لغو", "منوی اصلی"):
+            if text == "/start":
+                record_mentor_entry(session, user_id)
             self.set_state(state)
             markup = (self.menu(session, user_id=user_id) if bound_student(session, user_id, chat_id) is not None
                       else self.mentor_menu(session, user_id))

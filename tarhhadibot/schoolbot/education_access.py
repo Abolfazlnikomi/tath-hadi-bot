@@ -4,7 +4,7 @@ from sqlalchemy import select
 
 from .education_models import GuardianAccount, GuardianLink, Mentor, MentorClass, FamilyMessage, Homework, HomeworkSubmission
 from .features import enabled
-from .models import Classroom, Enrollment, Student
+from .models import Classroom, Enrollment, Student, utcnow
 from .preferences import is_admin
 
 
@@ -24,6 +24,30 @@ PERMISSIONS = {
 }
 
 ATTENDANCE_STAFF_BUTTON = "📋 پنل حضور و غیاب"
+FULL_ACCESS_LABEL = "همهٔ کلاس‌ها و همهٔ امکانات"
+FULL_ACCESS_NOTE = "این گزینه همهٔ مجوزهای مربی را برای کلاس‌های موجود فعال می‌کند؛ کلاس‌های بعدی جداگانه تخصیص می‌یابند."
+ALL_MENTOR_PERMISSIONS = sum(bit for bit, _ in PERMISSIONS.values())
+
+
+def grant_full_mentor_access(session, mentor):
+    if mentor.attendance_only:
+        return
+    assignments = {item.classroom_id: item for item in session.scalars(
+        select(MentorClass).where(MentorClass.mentor_id == mentor.user_id)
+    )}
+    for classroom_id in session.scalars(select(Classroom.id)):
+        assignment = assignments.get(classroom_id)
+        if assignment is None:
+            session.add(MentorClass(mentor_id=mentor.user_id, classroom_id=classroom_id,
+                                    permissions=ALL_MENTOR_PERMISSIONS))
+        else:
+            assignment.permissions |= ALL_MENTOR_PERMISSIONS
+
+
+def record_mentor_entry(session, user_id):
+    mentor = session.get(Mentor, user_id)
+    if mentor is not None and mentor.first_login_at is None and mentor_active(session, user_id):
+        mentor.first_login_at = utcnow()
 
 
 def attendance_only(session, user_id):
