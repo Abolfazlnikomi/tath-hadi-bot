@@ -20,7 +20,7 @@ from .planning import PLAN_BUTTON
 
 
 PAGE_SIZE = 8
-ADMIN_OPERATIONS = {"mentor_add", "mentor_delete", "assign", "guardian_add", "guardian_remove", "student_add"}
+ADMIN_OPERATIONS = {"mentor_add", "mentor_register", "mentor_delete", "assign", "guardian_add", "guardian_remove", "student_add"}
 ROUTES = {
     "class": (None, 1), "roster": ("roster", 2), "student": ("roster", 2),
     "reports": ("reports", 2), "report": ("reports", 2), "reportnew": ("reports", 1),

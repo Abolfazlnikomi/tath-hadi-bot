@@ -8,6 +8,7 @@ from .education_models import Mentor, MentorRegistration
 
 MENTOR_LOGIN_MODE = "mentor_login_phone"
 STUDENT_LOGIN_BUTTON = "ورود به‌عنوان دانش‌آموز"
+PENDING_MENTORS = ("مربیان در انتظار اولین ورود", "ed:pendingmentors:0")
 
 
 class MentorRegistrationMixin:
@@ -27,8 +28,6 @@ class MentorRegistrationMixin:
             return
         try:
             rows = excel.parse(self.api.download(document), "mentors", None, self.config.max_excel_rows)["rows"]
-            if any(len(row["name"]) > 100 for row in rows):
-                raise ValueError("نام مربی حداکثر ۱۰۰ نویسه است.")
         except BaleError as error:
             if error.code not in (400, 403, 404):
                 raise
@@ -50,20 +49,38 @@ class MentorRegistrationMixin:
             self.say(session, chat_id, "این درخواست معتبر نیست یا قبلاً ثبت شده است.")
             return
         self.set_state(state)
-        registered = 0
-        for row in pending["rows"]:
-            registration = session.get(MentorRegistration, row["national_id"])
-            if registration is not None and registration.user_id is not None:
-                continue
-            if registration is None:
-                registration = MentorRegistration(national_id=row["national_id"])
-                session.add(registration)
-            registration.name, registration.phone = row["name"], row["phone"]
-            registration.activation_hash = None
-            registered += 1
+        registered = sum(self.save_mentor_registration(session, row) for row in pending["rows"])
         self.audit(session, user_id, "mentor_excel_import", count=registered)
-        self.say(session, chat_id, f"ثبت یا به‌روزرسانی: {registered} | حساب‌های قبلاً متصل: {len(pending['rows']) - registered}\n"
-                 "مربیان با کد ملی و شماره تماس ثبت‌شده وارد می‌شوند.")
+        self.education_say(session, chat_id, f"ثبت یا به‌روزرسانی: {registered} | حساب‌های قبلاً متصل (بدون تغییر): "
+                           f"{len(pending['rows']) - registered}\n"
+                           "مربیان با کد ملی و شماره تماس ثبت‌شده وارد می‌شوند.", [[PENDING_MENTORS]])
+
+    def save_mentor_registration(self, session, row):
+        registration = session.get(MentorRegistration, row["national_id"], with_for_update=True)
+        if registration is not None and registration.user_id is not None:
+            return False
+        if registration is None:
+            registration = MentorRegistration(national_id=row["national_id"])
+            session.add(registration)
+        registration.name, registration.phone = row["name"], row["phone"]
+        registration.activation_hash = None
+        return True
+
+    def pending_mentors(self, session, chat_id, page):
+        page_size = 15
+        names = list(session.scalars(select(MentorRegistration.name).where(
+            MentorRegistration.user_id.is_(None),
+        ).order_by(MentorRegistration.name, MentorRegistration.national_id)
+            .offset(page * page_size).limit(page_size + 1)))
+        heading = "مربیان ثبت‌شده در انتظار اولین ورود"
+        body = "\n".join(f"• {name}" for name in names[:page_size]) or "موردی برای نمایش نیست."
+        navigation = []
+        if page:
+            navigation.append(("قبلی", f"ed:pendingmentors:{page - 1}"))
+        if len(names) > page_size:
+            navigation.append(("بعدی", f"ed:pendingmentors:{page + 1}"))
+        self.education_say(session, chat_id, f"{heading}\n{body}",
+                           ([navigation] if navigation else []) + [[("بازگشت به مربیان", "ed:manage:0")]])
 
     def mentor_phone_prompt(self, session, chat_id, state, error=None):
         keyboard = {"remove_keyboard": True}

@@ -73,6 +73,13 @@ def phone_number(value, optional=False):
     return value
 
 
+def mentor_registration_row(name, code, phone):
+    name = normalize(name)
+    if not 1 <= len(name) <= 100 or INVALID_XLSX_TEXT.search(name) or any(char in name for char in "\r\n\t"):
+        raise ExcelError("نام خانوادگی الزامی و حداکثر ۱۰۰ نویسه در یک خط است.")
+    return {"name": name, "national_id": national_id(code), "phone": phone_number(normalize(phone))}
+
+
 def student_phone_columns(headers):
     required = HEADERS["students"][:2]
     optional = dict(zip(HEADERS["students"][2:], (*STUDENT_PHONE_FIELDS, "grade", "school")))
@@ -121,6 +128,10 @@ def workbook(kind, rows=(), classroom_id=None, session_date=None, *, coin_catego
             cell.number_format = "@"
     for index in range(1, len(headers) + 1):
         sheet.column_dimensions[get_column_letter(index)].width = 30
+    if kind == "mentors":
+        for column in ("B", "C"):
+            sheet.column_dimensions[column].number_format = "@"
+            sheet[f"{column}2"].number_format = "@"
     sheet.freeze_panes = "A2"
     sheet.auto_filter.ref = sheet.dimensions
     if kind == "attendance":
@@ -191,6 +202,12 @@ def parse(content, kind, classroom_id, max_rows=10000, *, coin_categories=()):
             while headers and not headers[-1]:
                 headers.pop()
             phone_columns = student_phone_columns(headers)
+        elif kind == "mentors":
+            headers = [normalize(value) for value in headers]
+            while headers and not headers[-1]:
+                headers.pop()
+            if headers != expected:
+                raise ExcelError("عنوان ستون‌ها را تغییر ندهید.")
         elif headers != expected and not (kind == "attendance" and headers == HEADERS[kind][:3]):
             raise ExcelError("عنوان ستون‌ها را تغییر ندهید.")
         records, seen = [], set()
@@ -276,12 +293,15 @@ def parse(content, kind, classroom_id, max_rows=10000, *, coin_categories=()):
                                 raise ExcelError(f"ستون «{header}»: {error}") from error
                     key = code
                 elif kind == "mentors":
+                    if any(values[3:]):
+                        raise ExcelError("داده‌ها را فقط در سه ستون قالب وارد کنید.")
                     name, code, phone = values[:3]
-                    code = national_id(code)
-                    if not name or len(name) > 200:
-                        raise ExcelError("نام الزامی و حداکثر ۲۰۰ کاراکتر است.")
-                    record = {"national_id": code, "name": name, "phone": phone_number(phone)}
-                    key = code
+                    if type(cells[1].value) is int and code.isdigit():
+                        code = code.zfill(10)
+                    if type(cells[2].value) is int and len(phone) == 10 and phone.startswith("9"):
+                        phone = "0" + phone
+                    record = mentor_registration_row(name, code, phone)
+                    key = record["national_id"]
                 else:
                     code = national_id(values[0])
                     if kind == "meeting_invites":

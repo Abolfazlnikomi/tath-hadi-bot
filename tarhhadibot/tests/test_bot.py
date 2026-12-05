@@ -753,9 +753,26 @@ class BotTests(unittest.TestCase):
     def test_mentor_excel_registration_logs_in_with_national_id_and_phone(self):
         owner = self.config.admin_id
         self.callback("ed:uploadmentor")
-        self.api.content = excel.workbook("mentors", [("مربی نمونه", "۰۰۱۲۳۴۵۶۷۹", "۰۹۱۲۳۴۵۶۷۸۹")])
+        book = load_workbook(BytesIO(excel.workbook("mentors")))
+        self.assertEqual(book.active["B2"].number_format, "@")
+        self.assertEqual(book.active["C2"].number_format, "@")
+        book.active["A2"] = "مربی نمونه"
+        book.active["B2"] = 12345679
+        book.active["C2"] = 9123456789
+        book.active["D2"].number_format = "@"
+        content = BytesIO()
+        book.save(content)
+        self.api.content = content.getvalue()
         self.message(user=owner, document={"file_id": "fixture"})
-        self.callback("mi:" + self.current_nonce())
+        confirm = self.last_payload_for(owner)["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+        with self.sessions() as session:
+            self.assertIsNone(session.get(MentorRegistration, "0012345679"))
+        self.callback(confirm)
+        self.assertIn("ثبت یا به‌روزرسانی: 1", self.latest_text())
+        self.callback("ed:pendingmentors:0")
+        self.assertIn("مربی نمونه", self.latest_text())
+        self.callback(confirm)
+        self.assertIn("قبلاً ثبت شده", self.latest_text())
         with self.sessions() as session:
             registration = session.get(MentorRegistration, "0012345679")
             self.assertIsNone(registration.user_id)
@@ -780,6 +797,44 @@ class BotTests(unittest.TestCase):
             registration = session.get(MentorRegistration, "0012345679")
             self.assertEqual((registration.user_id, registration.phone), (41, "09123456789"))
             self.assertIsNone(session.get(Mentor, 42))
+        self.callback("ed:pendingmentors:0")
+        self.assertIn("موردی برای نمایش نیست", self.latest_text())
+        self.callback("ed:uploadmentor")
+        self.api.content = excel.workbook("mentors", [("نام جایگزین", "0012345679", "09333333333")])
+        self.message(user=owner, document={"file_id": "fixture"})
+        self.callback("mi:" + self.current_nonce())
+        self.assertIn("حساب‌های قبلاً متصل (بدون تغییر): 1", self.latest_text())
+        with self.sessions() as session:
+            registration = session.get(MentorRegistration, "0012345679")
+            self.assertEqual((registration.name, registration.phone), ("مربی نمونه", "09123456789"))
+
+    def test_manual_mentor_registration_validates_and_requires_admin_confirmation(self):
+        owner = self.config.admin_id
+        self.message(MENTOR_ADMIN, user=owner)
+        self.assertIn("ثبت دستی مربی", self.button_texts(self.last_payload_for(owner)))
+        self.callback("ed:add", user=41)
+        self.assertIn("مجاز نیست", self.latest_text())
+        self.callback("ed:add")
+        self.message("احمدی\n۱۲۳\n۰۹۱۲۳۴۵۶۷۸۹", user=owner)
+        self.assertIn("۱۰ رقم", self.latest_text())
+        self.message("احمدی\n۰۰۱۲۳۴۵۶۷۹\n۱۲۳", user=owner)
+        self.assertIn("۱۰ تا ۱۵ رقم", self.latest_text())
+        self.message("احمدی\n۰۰۱۲۳۴۵۶۷۹\n۰۹۱۲۳۴۵۶۷۸۹", user=owner)
+        with self.sessions() as session:
+            self.assertIsNone(session.get(MentorRegistration, "0012345679"))
+        self.confirm_education()
+        self.assertIn("مربی ثبت شد", self.latest_text())
+        self.message("0012345679", user=41)
+        self.message("09123456789", user=41)
+        with self.sessions() as session:
+            self.assertEqual(session.get(Mentor, 41).name, "احمدی")
+        self.callback("ed:add")
+        self.message("جعفری\n0012345679\n09333333333", user=owner)
+        self.confirm_education()
+        self.assertIn("اطلاعات تغییر نکرد", self.latest_text())
+        with self.sessions() as session:
+            registration = session.get(MentorRegistration, "0012345679")
+            self.assertEqual((registration.name, registration.phone), ("احمدی", "09123456789"))
 
     def test_mentor_phone_attempts_are_limited_across_restarts(self):
         with self.sessions.begin() as session:
@@ -859,7 +914,7 @@ class BotTests(unittest.TestCase):
             session.flush()
             second = second_class.id
         self.message(MENTOR_ADMIN, user=owner)
-        self.callback("ed:add")
+        self.callback("ed:addbyid")
         self.message("مربی نمونه\n۴۱", user=owner)
         self.confirm_education()
         self.message("/start", user=41)
