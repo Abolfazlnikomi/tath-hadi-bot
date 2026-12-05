@@ -14,14 +14,14 @@ from .education import EducationMixin
 from .education_access import (
     ATTENDANCE_STAFF_BUTTON, ID_MAX, MENTOR_ADMIN, MENTOR_PANEL, attendance_only, bound_student, identifiers, mentor_active,
 )
-from .education_models import GuardianAccount
+from .education_models import GuardianAccount, MentorRegistration
 from .features import (
     ATTENDANCE_BUTTON, COINS_ADMIN_BUTTON, COINS_STUDENT_BUTTON, CONSULTATION_BUTTON, CONTACT_BUTTON,
     DISCOUNTS_ADMIN_BUTTON, FEATURES, HOMEWORK_BUTTON, MY_CLASSES_BUTTON, MY_MEETINGS_BUTTON, REMINDER_BUTTON,
     STUDENT_MEETING_BUTTON, SURVEY_ADMIN_BUTTON, SURVEY_BUTTON, TEXT_FEATURES, callback_features, enabled, state_features,
 )
 from .meetings import MeetingsMixin
-from .mentor_registration import MentorRegistrationMixin
+from .mentor_registration import MENTOR_LOGIN_MODE, STUDENT_LOGIN_BUTTON, MentorRegistrationMixin
 from .models import (
     Attendance, Audit, Classroom, Conversation, Discount, Enrollment, GlobalDiscount, LoginThrottle, Outbox, Setting,
     Student, utcnow,
@@ -164,6 +164,8 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
                 self.say(session, chat_id, "دسترسی مسئول حضور و غیاب غیرفعال است.", {"remove_keyboard": True})
         elif state.data.get("mode") in STUDENT_LOGIN_MODES:
             self.student_phone_prompt(session, chat_id, state.data["mode"])
+        elif state.data.get("mode") == MENTOR_LOGIN_MODE:
+            self.mentor_phone_prompt(session, chat_id, state)
         elif bound_student(session, user_id, chat_id) is not None:
             self.home(session, chat_id, False, user_id)
         elif mentor_active(session, user_id):
@@ -296,6 +298,9 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
             if not admin and state.data.get("mode") in STUDENT_LOGIN_MODES:
                 self.student_phone_prompt(session, chat_id, state.data["mode"])
                 return
+            if not admin and state.data.get("mode") == MENTOR_LOGIN_MODE:
+                self.mentor_phone_prompt(session, chat_id, state)
+                return
             if state.data.get("mode") == "rsvp_reason" and not data.startswith(("mr:", "pf:r:", "mf:r:")):
                 self.say(session, chat_id, "ابتدا علت عدم حضور را بنویسید.")
                 return
@@ -385,6 +390,18 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
             ) else text
             self.meeting_reason(session, chat_id, user_id, state, reason)
             return
+        if not admin and state.data.get("mode") == MENTOR_LOGIN_MODE:
+            if text in ("/start", "/cancel", "لغو", "منوی اصلی"):
+                self.set_state(state)
+                self.say(session, chat_id, STUDENT_ID_PROMPT, {"remove_keyboard": True})
+            elif text == STUDENT_LOGIN_BUTTON and state.data.get("student_option") and state.data["chat_id"] == chat_id:
+                student = session.scalar(select(Student).where(
+                    Student.national_id == state.data["national_id"], Student.active.is_(True),
+                ))
+                self.student_login_start(session, chat_id, user_id, state, student)
+            else:
+                self.mentor_login(session, chat_id, user_id, state, text)
+            return
         if not admin and state.data.get("mode") in STUDENT_LOGIN_MODES:
             if text in ("/start", "/cancel", "لغو", "منوی اصلی"):
                 self.set_state(state)
@@ -436,10 +453,6 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
         if admin and text == ADMIN_SETTINGS_BUTTON:
             self.set_state(state)
             self.admin_settings_menu(session, chat_id, user_id)
-            return
-        if text == "/mentor":
-            self.set_state(state, mode="mentor_login")
-            self.say(session, chat_id, "کد ملی، شماره تماس و کد فعال‌سازی مربی را در یک پیام یا سه خط بفرستید.")
             return
         mentor = not admin and mentor_active(session, user_id)
         if text in (MENTOR_PANEL, ATTENDANCE_STAFF_BUTTON, "/attendance"):
@@ -501,9 +514,6 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
         if not admin and (state.data.get("mode") in ("coins_adjust", "coins_revoke_confirm") or
                           (state.data.get("mode") == "coins_confirm" and state.data.get("negative"))):
             self.coins_admin_message(session, chat_id, user_id, state, text)
-            return
-        if state.data.get("mode") == "mentor_login":
-            self.mentor_login(session, chat_id, user_id, state, text)
             return
         if admin and state.data.get("mode") == "mentor_upload":
             self.mentor_upload(session, chat_id, state, message)
@@ -665,37 +675,57 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
         self.audit(session, user_id, "student_login", student_id=student.id)
         self.say(session, chat_id, f"{student.full_name} عزیز، خوش آمدید.", self.menu(session, user_id=user_id))
 
+    def allow_login_attempt(self, session, chat_id, user_id):
+        now = utcnow()
+        throttle = session.get(LoginThrottle, user_id)
+        if throttle is None:
+            throttle = LoginThrottle(user_id=user_id, attempts=0, window_start=now)
+            session.add(throttle)
+        if now - throttle.window_start.replace(tzinfo=now.tzinfo) > timedelta(minutes=15):
+            throttle.attempts, throttle.window_start = 0, now
+        if throttle.attempts >= 10:
+            self.say(session, chat_id, "تعداد تلاش‌های ورود بیش از حد مجاز است؛ ۱۵ دقیقه بعد دوباره تلاش کنید.")
+            return None
+        throttle.attempts += 1
+        return throttle
+
+    def student_login_start(self, session, chat_id, user_id, state, student):
+        self.set_state(state)
+        if student is None:
+            self.say(session, chat_id, "کد ملی وارد شده در سامانه موجود نیست؛ لطفاً با مدیریت تماس بگیرید.",
+                     {"remove_keyboard": True})
+            return
+        existing = session.scalar(select(Student.id).where(
+            (Student.bale_user_id == user_id) | (Student.chat_id == chat_id),
+        ).limit(1))
+        if student.bale_user_id is not None or student.chat_id is not None or existing is not None:
+            self.say(session, chat_id, "این کد ملی یا حساب قبلاً متصل شده است؛ لطفاً با مدیریت تماس بگیرید.",
+                     {"remove_keyboard": True})
+            return
+        self.set_state(state, mode="student_login_father", student_id=student.id, chat_id=chat_id)
+        self.student_phone_prompt(session, chat_id, "student_login_father")
+
     def student_message(self, session, chat_id, user_id, state, text):
         student = session.scalar(select(Student).where(Student.bale_user_id == user_id, Student.active.is_(True)))
         if student is None:
-            throttle = session.get(LoginThrottle, user_id)
-            if throttle is None:
-                throttle = LoginThrottle(user_id=user_id, attempts=0, window_start=utcnow())
-                session.add(throttle)
-            if utcnow() - throttle.window_start.replace(tzinfo=utcnow().tzinfo) > timedelta(minutes=15):
-                throttle.attempts = 0
-                throttle.window_start = utcnow()
-            if throttle.attempts >= 10:
-                self.say(session, chat_id, "تعداد تلاش‌های ورود بیش از حد مجاز است؛ ۱۵ دقیقه بعد دوباره تلاش کنید.")
+            if self.allow_login_attempt(session, chat_id, user_id) is None:
                 return
-            throttle.attempts += 1
             try:
                 code = excel.national_id(text)
             except ValueError:
                 self.say(session, chat_id, "کد ملی باید دقیقاً ۱۰ رقم باشد.")
                 return
             student = session.scalar(select(Student).where(Student.national_id == code, Student.active.is_(True)))
-            if student is None:
-                self.say(session, chat_id, "کد ملی وارد شده در سامانه موجود نیست؛ لطفاً با مدیریت تماس بگیرید.")
-                return
-            existing = session.scalar(select(Student.id).where(
-                (Student.bale_user_id == user_id) | (Student.chat_id == chat_id),
-            ).limit(1))
-            if student.bale_user_id is not None or student.chat_id is not None or existing is not None:
+            registration = session.get(MentorRegistration, code)
+            if registration is not None and registration.user_id is None:
+                student_option = student is not None and student.bale_user_id is None and student.chat_id is None
+                self.set_state(state, mode=MENTOR_LOGIN_MODE, national_id=code, chat_id=chat_id,
+                               student_option=student_option)
+                self.mentor_phone_prompt(session, chat_id, state)
+            elif registration is not None and student is None:
                 self.say(session, chat_id, "این کد ملی یا حساب قبلاً متصل شده است؛ لطفاً با مدیریت تماس بگیرید.")
-                return
-            self.set_state(state, mode="student_login_father", student_id=student.id, chat_id=chat_id)
-            self.student_phone_prompt(session, chat_id, "student_login_father")
+            else:
+                self.student_login_start(session, chat_id, user_id, state, student)
             return
 
         if text == COINS_STUDENT_BUTTON:

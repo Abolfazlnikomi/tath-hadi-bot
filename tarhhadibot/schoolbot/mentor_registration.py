@@ -1,16 +1,13 @@
-import base64
-import hashlib
 import secrets
-from datetime import timedelta
+
+from sqlalchemy import select
 
 from . import excel
 from .api import BaleError
 from .education_models import Mentor, MentorRegistration
-from .models import LoginThrottle, utcnow
 
-
-def _digest(code):
-    return hashlib.sha256(code.encode("utf-8")).hexdigest()
+MENTOR_LOGIN_MODE = "mentor_login_phone"
+STUDENT_LOGIN_BUTTON = "ورود به‌عنوان دانش‌آموز"
 
 
 class MentorRegistrationMixin:
@@ -42,7 +39,7 @@ class MentorRegistrationMixin:
             return
         nonce = secrets.token_hex(8)
         self.set_state(state, mode="mentor_import", nonce=nonce, rows=rows)
-        self.education_say(session, chat_id, f"ثبت {len(rows)} مربی تأیید شود؟ برای حساب‌های فعال‌نشده کد جدید صادر می‌شود.",
+        self.education_say(session, chat_id, f"ثبت یا به‌روزرسانی {len(rows)} مربی تأیید شود؟ حساب‌های متصل تغییر نمی‌کنند.",
                            [[("تأیید ثبت", f"mi:{nonce}"), ("لغو", "cancel")]])
 
     def mentor_import(self, session, chat_id, user_id, state, nonce):
@@ -53,7 +50,7 @@ class MentorRegistrationMixin:
             self.say(session, chat_id, "این درخواست معتبر نیست یا قبلاً ثبت شده است.")
             return
         self.set_state(state)
-        credentials = []
+        registered = 0
         for row in pending["rows"]:
             registration = session.get(MentorRegistration, row["national_id"])
             if registration is not None and registration.user_id is not None:
@@ -61,43 +58,41 @@ class MentorRegistrationMixin:
             if registration is None:
                 registration = MentorRegistration(national_id=row["national_id"])
                 session.add(registration)
-            code = secrets.token_hex(8)
             registration.name, registration.phone = row["name"], row["phone"]
-            registration.activation_hash = _digest(code)
-            credentials.append((row["name"], row["national_id"], row["phone"], code))
-        self.audit(session, user_id, "mentor_excel_import", count=len(credentials))
-        if credentials:
-            content = excel.workbook("mentor_codes", credentials)
-            self.queue(session, "sendDocument", {"chat_id": chat_id, "caption":
-                       "محرمانه: فقط کد مربوط به هر مربی را برای خودش بفرستید. مربی با /mentor وارد می‌شود.",
-                       "_file": {"name": "mentor-activation.xlsx", "content": base64.b64encode(content).decode("ascii")}})
-        self.say(session, chat_id, f"ثبت یا صدور کد جدید: {len(credentials)} | حساب‌های قبلاً فعال: {len(pending['rows']) - len(credentials)}")
+            registration.activation_hash = None
+            registered += 1
+        self.audit(session, user_id, "mentor_excel_import", count=registered)
+        self.say(session, chat_id, f"ثبت یا به‌روزرسانی: {registered} | حساب‌های قبلاً متصل: {len(pending['rows']) - registered}\n"
+                 "مربیان با کد ملی و شماره تماس ثبت‌شده وارد می‌شوند.")
+
+    def mentor_phone_prompt(self, session, chat_id, state, error=None):
+        keyboard = {"remove_keyboard": True}
+        if state.data.get("student_option"):
+            keyboard = {"keyboard": [[{"text": STUDENT_LOGIN_BUTTON}]], "resize_keyboard": True}
+        prompt = "لطفاً شماره تماس ثبت‌شده برای ورود به پنل مربی را ارسال کنید."
+        self.say(session, chat_id, f"{error}\n{prompt}" if error else prompt, keyboard)
 
     def mentor_login(self, session, chat_id, user_id, state, text):
-        now = utcnow()
-        throttle = session.get(LoginThrottle, user_id)
+        pending = state.data
+        if pending["chat_id"] != chat_id:
+            return
+        throttle = self.allow_login_attempt(session, chat_id, user_id)
         if throttle is None:
-            throttle = LoginThrottle(user_id=user_id, attempts=0, window_start=now)
-            session.add(throttle)
-        if now - throttle.window_start.replace(tzinfo=now.tzinfo) > timedelta(minutes=15):
-            throttle.attempts, throttle.window_start = 0, now
-        if throttle.attempts >= 6:
-            self.say(session, chat_id, "تعداد تلاش‌ها بیش از حد مجاز است. ۱۵ دقیقه بعد دوباره تلاش کنید.")
             return
-        throttle.attempts += 1
-        fields = text.split()
-        registration = None
-        if len(fields) == 3 and len(fields[2]) == 16:
-            try:
-                registration = session.get(MentorRegistration, excel.national_id(fields[0]))
-            except ValueError:
-                pass
-        if (registration is None or registration.user_id is not None or not registration.activation_hash
-                or registration.phone != excel.normalize(fields[1])
-                or not secrets.compare_digest(registration.activation_hash, _digest(fields[2].lower()))):
-            self.say(session, chat_id, "اطلاعات ورود معتبر نیست. کد ملی، شماره تماس و کد فعال‌سازی را بررسی کنید.")
+        try:
+            phone = excel.phone_number(excel.normalize(text))
+        except ValueError as error:
+            self.mentor_phone_prompt(session, chat_id, state, str(error))
             return
-        from sqlalchemy import select
+        registration = session.get(MentorRegistration, pending["national_id"], with_for_update=True)
+        if registration is None or registration.user_id is not None:
+            self.set_state(state)
+            self.say(session, chat_id, "این کد ملی برای ورود قابل استفاده نیست؛ لطفاً با مدیریت تماس بگیرید.",
+                     {"remove_keyboard": True})
+            return
+        if registration.phone != phone:
+            self.mentor_phone_prompt(session, chat_id, state, "شماره تماس با اطلاعات ثبت‌شده مطابقت ندارد.")
+            return
 
         occupied = session.scalar(select(MentorRegistration.national_id).where(MentorRegistration.user_id == user_id))
         mentor = session.get(Mentor, user_id)
@@ -112,4 +107,4 @@ class MentorRegistrationMixin:
         self.set_state(state)
         self.audit(session, user_id, "mentor_activate")
         self.say(session, chat_id, f"🌱 {registration.name} عزیز، به پنل مربیان خوش آمدید. کلاس‌ها پس از تخصیص ادمین نمایش داده می‌شوند.",
-                 self.mentor_menu(session))
+                 self.mentor_menu(session, user_id))

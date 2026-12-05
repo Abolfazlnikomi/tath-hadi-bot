@@ -750,31 +750,59 @@ class BotTests(unittest.TestCase):
         with self.sessions() as session:
             self.assertEqual(session.scalar(select(Outbox.status).where(Outbox.dedupe_key.startswith("sr:"))), "expired")
 
-    def test_mentor_excel_registration_requires_single_use_activation(self):
+    def test_mentor_excel_registration_logs_in_with_national_id_and_phone(self):
         owner = self.config.admin_id
         self.callback("ed:uploadmentor")
-        self.api.content = excel.workbook("mentors", [("مربی نمونه", "۰۰۱۲۳۴۵۶۷۸", "۰۹۱۲۳۴۵۶۷۸۹")])
+        self.api.content = excel.workbook("mentors", [("مربی نمونه", "۰۰۱۲۳۴۵۶۷۹", "۰۹۱۲۳۴۵۶۷۸۹")])
         self.message(user=owner, document={"file_id": "fixture"})
         self.callback("mi:" + self.current_nonce())
         with self.sessions() as session:
-            output = session.scalar(select(Outbox).where(Outbox.method == "sendDocument").order_by(Outbox.id.desc()).limit(1))
-            registration = session.get(MentorRegistration, "0012345678")
+            registration = session.get(MentorRegistration, "0012345679")
             self.assertIsNone(registration.user_id)
-            book = load_workbook(BytesIO(base64.b64decode(output.payload["_file"]["content"])))
-        code = book.active["D2"].value
-        book.close()
-        self.message("/mentor", user=41)
-        self.message("0012345678 09123456789", user=41)
-        self.assertIn("معتبر نیست", self.latest_text())
-        self.message(f"0012345678 09123456789 {code}", user=41)
-        self.assertIn("خوش آمدید", self.latest_text())
-        self.message("/mentor", user=42)
-        self.message(f"0012345678 09123456789 {code}", user=42)
-        self.assertIn("معتبر نیست", self.latest_text())
+            self.assertIsNone(registration.activation_hash)
+            self.assertEqual(session.scalar(select(func.count()).select_from(Outbox)
+                                            .where(Outbox.method == "sendDocument")), 1)
+        self.message("/start", user=41)
+        self.assertIn("کد ملی", self.latest_text())
+        self.message("۰۰۱۲۳۴۵۶۷۹", user=41)
+        self.assertIn("شماره تماس", self.latest_text())
+        self.message("0012345679", user=42)
+        self.message("09111111111", user=41)
+        self.assertIn("مطابقت ندارد", self.latest_text())
         with self.sessions() as session:
-            registration = session.get(MentorRegistration, "0012345678")
-            self.assertEqual((registration.user_id, registration.activation_hash), (41, None))
+            self.assertIsNone(session.get(Mentor, 41))
+        self.message("۰۹۱۲۳۴۵۶۷۸۹", user=41)
+        self.assertIn("خوش آمدید", self.latest_text())
+        self.assertEqual(self.last_payload_for(41)["reply_markup"]["keyboard"][0][0]["text"], MENTOR_PANEL)
+        self.message("09123456789", user=42)
+        self.assertIn("قابل استفاده نیست", self.latest_text())
+        with self.sessions() as session:
+            registration = session.get(MentorRegistration, "0012345679")
+            self.assertEqual((registration.user_id, registration.phone), (41, "09123456789"))
             self.assertIsNone(session.get(Mentor, 42))
+
+    def test_mentor_phone_attempts_are_limited_across_restarts(self):
+        with self.sessions.begin() as session:
+            session.add(MentorRegistration(national_id="0012345679", name="مربی نمونه", phone="09123456789",
+                                           activation_hash="legacy"))
+        self.message("0012345679", user=41)
+        for _index in range(9):
+            self.message("09111111111", user=41)
+        self.message("09123456789", user=41)
+        self.assertIn("بیش از حد", self.latest_text())
+        self.message("/start", user=41)
+        self.message("0012345679", user=41)
+        self.assertIn("بیش از حد", self.latest_text())
+        with self.sessions() as session:
+            self.assertIsNone(session.get(Mentor, 41))
+
+    def test_shared_national_id_can_still_use_student_login(self):
+        with self.sessions.begin() as session:
+            session.add(MentorRegistration(national_id="0012345678", name="مربی نمونه", phone="09123456789"))
+        self.message("0012345678")
+        keyboard = self.last_payload_for(25)["reply_markup"]["keyboard"]
+        self.message(keyboard[0][0]["text"])
+        self.assertIn("شماره تماس فعال پدر", self.latest_text())
 
     def login_student(self, user=25):
         self.message("0012345678", user=user)
