@@ -30,6 +30,9 @@ HEADERS = {
     "weekly_absences": ["کلاس", "کد ملی", "نام و نام خانوادگی", "تاریخ شمسی", "علت ثبت‌شده"],
 }
 STUDENT_PHONE_FIELDS = ("phone", "father_phone", "mother_phone")
+STUDENT_EDIT_FIELDS = ("full_name", "national_id", *STUDENT_PHONE_FIELDS, "grade", "school")
+STUDENT_EDIT_LABELS = dict(zip(STUDENT_EDIT_FIELDS, HEADERS["students"]))
+HEADERS["student_edit"] = HEADERS["students"]
 DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
 INVALID_XLSX_TEXT = compile_pattern(r"[^\x09\x0a\x0d\x20-\ud7ff\ue000-\ufffd\U00010000-\U0010ffff]")
 
@@ -73,6 +76,22 @@ def phone_number(value, optional=False):
     return value
 
 
+def student_edit_value(field, value):
+    value = discount_text(value)
+    if field == "national_id":
+        return national_id(value)
+    if field == "full_name" and value in ("", "-"):
+        raise ExcelError("نام و نام خانوادگی الزامی است.")
+    if value == "-":
+        return "" if field == "phone" else None
+    if field in STUDENT_PHONE_FIELDS:
+        return phone_number(normalize(value))
+    limit = 40 if field == "grade" else 200
+    if not value or len(value) > limit or INVALID_XLSX_TEXT.search(value) or any(char in value for char in "\r\n\t"):
+        raise ExcelError(f"«{STUDENT_EDIT_LABELS[field]}» باید یک خط و حداکثر {limit} نویسه باشد.")
+    return value
+
+
 def mentor_registration_row(name, code, phone):
     name = normalize(name)
     if not 1 <= len(name) <= 100 or INVALID_XLSX_TEXT.search(name) or any(char in name for char in "\r\n\t"):
@@ -102,7 +121,7 @@ def coin_category_signature(categories):
     return sha256(json.dumps(categories).encode()).hexdigest()
 
 
-def workbook(kind, rows=(), classroom_id=None, session_date=None, *, coin_categories=()):
+def workbook(kind, rows=(), classroom_id=None, session_date=None, *, coin_categories=(), edit_token=None):
     book = Workbook()
     sheet = book.active
     sheet.title = "داده‌ها"
@@ -115,6 +134,8 @@ def workbook(kind, rows=(), classroom_id=None, session_date=None, *, coin_catego
         cell.fill = PatternFill("solid", fgColor="245B78")
     for index, row in enumerate(rows, 2):
         values = [str(value) if value is not None else "" for value in row]
+        if kind == "student_edit" and any(INVALID_XLSX_TEXT.search(value) for value in values):
+            raise ExcelError("پرونده نویسهٔ ناسازگار با اکسل دارد؛ ابتدا آن را دستی اصلاح کنید.")
         if kind in ("discounts", "discount_report") and any(INVALID_XLSX_TEXT.search(value) for value in values):
             raise ExcelError(f"ردیف {index} (کد ملی {values[0]}): دادهٔ قبلی کاراکتر ناسازگار با اکسل دارد.")
         if kind == "coin_awards":
@@ -149,13 +170,15 @@ def workbook(kind, rows=(), classroom_id=None, session_date=None, *, coin_catego
     metadata.append(["session_date", session_date or ""])
     if kind == "coin_awards":
         metadata.append(["coin_categories", coin_category_signature(coin_categories)])
+    elif kind == "student_edit":
+        metadata.append(["edit_token", edit_token])
     metadata.sheet_state = "hidden"
     output = BytesIO()
     book.save(output)
     return output.getvalue()
 
 
-def parse(content, kind, classroom_id, max_rows=10000, *, coin_categories=()):
+def parse(content, kind, classroom_id, max_rows=10000, *, coin_categories=(), edit_token=None):
     try:
         with ZipFile(BytesIO(content)) as archive:
             if sum(item.file_size for item in archive.infolist()) > 40 * 1024 * 1024:
@@ -173,6 +196,8 @@ def parse(content, kind, classroom_id, max_rows=10000, *, coin_categories=()):
                 or str(metadata["classroom_id"] or "") != str(classroom_id or "")):
             raise ExcelError("این فایل مربوط به کلاس یا عملیات انتخاب‌شده نیست.")
         session_date = metadata.get("session_date")
+        if kind == "student_edit" and (not edit_token or metadata.get("edit_token") != edit_token):
+            raise ExcelError("فایل مربوط به این درخواست نیست؛ آخرین فایل دریافتی را بفرستید.")
         if kind == "attendance":
             try:
                 parsed = datetime.strptime(session_date, "%Y-%m-%d").date()
@@ -182,6 +207,8 @@ def parse(content, kind, classroom_id, max_rows=10000, *, coin_categories=()):
                 raise ExcelError("ثبت حضور و غیاب برای آینده مجاز نیست.")
         sheet = book["داده‌ها"]
         expected = HEADERS[kind]
+        if kind == "student_edit" and ((sheet.max_column or 0) > len(expected) or (sheet.max_row or 0) > 2):
+            raise ExcelError("فقط یک ردیف دانش‌آموز و ستون‌های قالب مجاز است.")
         if kind == "student_removal" and (sheet.max_column or 0) > len(expected):
             raise ExcelError("ستون اضافه در قالب حذف دانش‌آموز مجاز نیست.")
         if kind == "coin_awards":
@@ -222,7 +249,12 @@ def parse(content, kind, classroom_id, max_rows=10000, *, coin_categories=()):
                 raise ExcelError(f"ردیف {index}: استفاده از فرمول مجاز نیست.")
             values = [normalize(cell.value) for cell in cells]
             try:
-                if kind == "student_removal":
+                if kind == "student_edit":
+                    if records or len(cells) != len(expected):
+                        raise ExcelError("فقط یک ردیف دانش‌آموز و ستون‌های قالب مجاز است.")
+                    key = edit_token
+                    record = {field: discount_text(cell.value) for field, cell in zip(STUDENT_EDIT_FIELDS, cells)}
+                elif kind == "student_removal":
                     if len(values) != len(expected):
                         raise ExcelError("تعداد ستون‌ها با قالب حذف دانش‌آموز یکسان نیست.")
                     status, permanent = values[2:]

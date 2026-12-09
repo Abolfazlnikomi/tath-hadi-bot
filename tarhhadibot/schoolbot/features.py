@@ -94,6 +94,10 @@ def callback_features(data):
         "purge": ["students"],
         "archived_students": ["students"],
         "student_profile": ["students"],
+        "student_manage": ["students"],
+        "student_edit_manual": ["students"],
+        "student_edit_field": ["students"],
+        "student_edit_excel": ["students", "excel"],
         "record": ["discounts"],
         "discount_classes": ["discounts"],
         "discount_class": ["discounts"],
@@ -109,6 +113,10 @@ def state_features(data):
     mode = data.get("mode", "")
     if mode in ("upload_student_removal", "confirm_student_removal"):
         return ["students", "excel"]
+    if mode == "student_edit_upload" or (mode == "confirm_student_edit" and data.get("source") == "excel"):
+        return ["students", "excel"]
+    if mode in ("student_edit_input", "confirm_student_edit"):
+        return ["students"]
     if mode in ("coins_batch_upload", "coins_batch_confirm"):
         return ["coins", "excel"]
     if mode.startswith("coins_"):

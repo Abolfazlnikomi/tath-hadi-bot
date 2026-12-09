@@ -2119,6 +2119,92 @@ class BotTests(unittest.TestCase):
         self.message("/start")
         self.assertIn(MY_CLASSES_BUTTON, self.button_texts(self.last_payload_for(25)))
 
+    def test_student_profile_shows_classes_and_saves_manual_edit_after_confirmation(self):
+        owner = self.config.admin_id
+        self.message("👤 مدیریت دانش‌آموز", user=owner)
+        self.message("۰۰۱۲۳۴۵۶۷۸", user=owner)
+        self.assertIn("مشاهده کلاس و ویرایش اطلاعات دانش‌آموز", self.button_texts(self.last_payload_for(owner)))
+        self.callback(f"student_manage:{self.student_id}:0")
+        self.assertIn("ریاضی", self.button_texts(self.last_payload_for(owner)))
+        self.callback(f"class:{self.class_id}")
+        self.assertIn("ریاضی", self.latest_text())
+        self.callback(f"student_edit_manual:{self.student_id}")
+        self.assertIn("مدرسه", self.button_texts(self.last_payload_for(owner)))
+        self.callback(f"student_edit_field:{self.student_id}:6")
+        self.message("مدرسهٔ نمونه", user=owner)
+        nonce = self.current_nonce()
+        with self.sessions() as session:
+            self.assertIsNone(session.get(Student, self.student_id).school)
+        self.callback(f"student_manage:{self.student_id}:0")
+        self.callback(f"confirm:{nonce}")
+        with self.sessions() as session:
+            self.assertIsNone(session.get(Student, self.student_id).school)
+        self.callback(f"student_edit_field:{self.student_id}:6")
+        self.message("مدرسهٔ نمونه", user=owner)
+        self.callback(f"confirm:{self.current_nonce()}")
+        with self.sessions() as session:
+            self.assertEqual(session.get(Student, self.student_id).school, "مدرسهٔ نمونه")
+            self.assertIsNotNone(session.get(Enrollment, (self.class_id, self.student_id)))
+
+    def test_student_profile_excel_is_bound_to_request_and_only_patches_edited_fields(self):
+        owner = self.config.admin_id
+        with self.sessions.begin() as session:
+            session.get(Student, self.student_id).mother_phone = "09111111111"
+        document = {"file_id": "profile", "file_name": "student-profile.xlsx"}
+
+        def get_workbook():
+            self.callback(f"student_edit_excel:{self.student_id}")
+            with self.sessions() as session:
+                outbox = session.scalar(select(Outbox).where(Outbox.method == "sendDocument").order_by(Outbox.id.desc()))
+                return load_workbook(BytesIO(base64.b64decode(outbox.payload["_file"]["content"])))
+
+        def upload(book):
+            output = BytesIO()
+            book.save(output)
+            self.api.content = output.getvalue()
+            self.message(None, user=owner, document=document)
+
+        old = get_workbook()
+        book = get_workbook()
+        upload(old)
+        self.assertIn("فایل مربوط به این درخواست نیست", self.latest_text())
+        sheet = book["داده‌ها"]
+        self.assertEqual(sheet["B2"].value, "0012345678")
+        self.assertEqual(sheet["B2"].number_format, "@")
+        sheet["A2"] = "=1+1"
+        upload(book)
+        self.assertIn("فرمول مجاز نیست", self.latest_text())
+        sheet["A2"] = "نام اصلاح‌شده"
+        sheet["B2"] = "0012345680"
+        sheet["C2"] = None
+        sheet["E2"] = "-"
+        upload(book)
+        self.assertIn("پیش‌نمایش", self.latest_text())
+        self.callback(f"confirm:{self.current_nonce()}")
+        with self.sessions() as session:
+            student = session.get(Student, self.student_id)
+            self.assertEqual((student.full_name, student.national_id, student.phone, student.mother_phone),
+                             ("نام اصلاح‌شده", "0012345680", "09123456789", None))
+            self.assertIsNotNone(session.get(Enrollment, (self.class_id, self.student_id)))
+
+    def test_student_profile_rejects_unauthorized_duplicate_and_stale_edits(self):
+        owner = self.config.admin_id
+        self.callback(f"student_edit_field:{self.student_id}:1", user=25)
+        self.assertIn("دسترسی مجاز نیست", self.latest_text())
+        with self.sessions.begin() as session:
+            session.add(Student(national_id="0012345679", full_name="دیگر", phone=""))
+        self.callback(f"student_edit_field:{self.student_id}:1")
+        self.message("0012345679", user=owner)
+        self.assertIn("برای دانش‌آموز دیگری ثبت شده", self.latest_text())
+        self.message("0012345680", user=owner)
+        nonce = self.current_nonce()
+        with self.sessions.begin() as session:
+            session.get(Student, self.student_id).grade = "نهم"
+        self.callback(f"confirm:{nonce}")
+        self.assertIn("هیچ تغییری ذخیره نشد", self.latest_text())
+        with self.sessions() as session:
+            self.assertEqual(session.get(Student, self.student_id).national_id, "0012345678")
+
     def test_student_removal_excel_applies_mixed_choices_only_after_confirmation(self):
         owner = self.config.admin_id
         with self.sessions.begin() as session:

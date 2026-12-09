@@ -36,6 +36,7 @@ from .service import (
     get_pending_absences, members, previously_removed, purge_student, register_absence,
     revoke_student_access, validate_import,
 )
+from .student_profiles import StudentProfilesMixin
 from .surveys import SurveyMixin
 
 REFRESH_BUTTON = "🔄 به‌روزرسانی بات"
@@ -93,7 +94,7 @@ def reply(admin=False):
 
 
 class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, ParentMeetingsMixin, SmartRemindersMixin,
-          ConsultationsMixin, PlanningMixin, SurveyMixin, BackupMixin):
+          ConsultationsMixin, PlanningMixin, SurveyMixin, BackupMixin, StudentProfilesMixin):
     def __init__(self, config, api):
         self.config = config
         self.api = api
@@ -225,8 +226,10 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
         self.say(session, chat_id,
                  f"{student.full_name}\nکد ملی: {student.national_id}\nشماره: {student.phone or 'ثبت نشده'}"
                  f"\nپدر: {student.father_phone or 'ثبت نشده'}\nمادر: {student.mother_phone or 'ثبت نشده'}"
+                 f"\nپایه: {student.grade or 'ثبت نشده'}\nمدرسه: {student.school or 'ثبت نشده'}"
                  f"\nفعال: {'بله' if student.active else 'خیر'}\nمتصل: {'بله' if student.chat_id else 'خیر'}",
                  inline([
+                     [("مشاهده کلاس و ویرایش اطلاعات دانش‌آموز", f"student_manage:{student.id}:0")],
                      [("قطع دسترسی (حفظ سوابق)" if student.active else "بازگرداندن دسترسی", f"toggle:{student.id}")],
                      [("قطع اتصال حساب بله", f"unlink:{student.id}")],
                      [("حذف دائمی پرونده و سوابق", f"purge:{student.id}")],
@@ -1019,7 +1022,9 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
         if mode and mode.startswith("coins_"):
             self.coins_admin_message(session, chat_id, user_id, state, text, message)
             return
-        if mode == "admin_add":
+        if mode in ("student_edit_input", "student_edit_upload"):
+            self.student_profile_input(session, chat_id, state, message, text)
+        elif mode == "admin_add":
             if user_id != self.config.admin_id:
                 self.set_state(state)
                 self.say(session, chat_id, "فقط مدیر اصلی اجازه مدیریت ادمین‌ها را دارد.")
@@ -1291,6 +1296,9 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
         if not self.allow(session, chat_id, required):
             self.set_state(state)
             return
+        if action in ("student_manage", "student_edit_manual", "student_edit_field", "student_edit_excel"):
+            self.student_profile_action(session, chat_id, state, action, parts[1:])
+            return
         if action in ("discount_classes", "discount_class", "discount_roster", "discount_student"):
             self.discount_callback(session, chat_id, state, action, parts[1:])
             return
@@ -1389,6 +1397,8 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
                          f"پیام برای {len(targets)} نفر در صف قرار گرفت. نتیجه از «وضعیت ارسال‌ها» قابل مشاهده است.")
             elif mode == "confirm_student_removal":
                 self.apply_student_removal(session, chat_id, user_id, state.data)
+            elif mode == "confirm_student_edit":
+                self.apply_student_profile_edit(session, chat_id, user_id, state.data)
             elif mode == "confirm_remove":
                 enrollment = session.get(Enrollment, (state.data["classroom_id"], state.data["student_id"]))
                 student = session.get(Student, state.data["student_id"])
