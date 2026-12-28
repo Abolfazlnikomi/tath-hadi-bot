@@ -301,6 +301,8 @@ class Runner:
         self.stopping = True
 
     def close(self):
+        if getattr(self, "payment_server", None):
+            self.payment_server.close()
         try:
             self.api.close()
         finally:
@@ -311,7 +313,9 @@ class Runner:
                 self.engine.dispose()
 
     def run(self):
+        from .gateways import serve
         self.initialize()
+        self.payment_server = serve(self)
         logger.info("Database initialized; connecting to Bale")
         signal.signal(signal.SIGINT, self.stop)
         signal.signal(signal.SIGTERM, self.stop)

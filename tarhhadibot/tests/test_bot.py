@@ -2727,12 +2727,64 @@ class BotTests(unittest.TestCase):
             copies = session.scalars(select(Outbox).where(Outbox.method == "copyMessage"))
             self.assertEqual([m.payload["chat_id"] for m in copies], [25])
 
+    @patch.dict(os.environ, PAYMENT_RETURN_URL="https://school.example/verify")
+    @patch("schoolbot.gateways.request")
+    def test_payping_callback(self, request):
+        import json
+        from urllib.parse import urlencode
+        from schoolbot.gateways import callback_app
+        from schoolbot.models import Bill, Fee
+        owner = self.config.admin_id
+        self.login_student()
+        for action, token in [("token", "wallet"), ("payping", "Bearer example-secret"), ("custom", "other secret")]:
+            self.callback("ops:" + action)
+            self.message(token, user=owner)
+        with self.sessions.begin() as session:
+            self.assertNotIn("example-secret", session.get(Setting, "wallet:gateway:payping").value)
+            fee = Fee(title="هزینه", amount=12000, audience="all")
+            session.add(fee)
+            session.flush()
+            student = session.scalar(select(Student).where(Student.bale_user_id == 25))
+            bill = Bill(student_id=student.id, fee_id=fee.id, payload="old")
+            session.add(bill)
+            session.flush()
+            identifier = bill.id
+        self.callback(f"ops:pay:{identifier}", user=25)
+        self.assertEqual(self.button_texts(self.last_payload_for(25)), ["بله", "پی‌پینگ"])
+        request.return_value = {"paymentCode": "abc", "url": "https://payping.ir/test"}
+        self.callback(f"ops:via:{identifier}:payping", user=26)
+        request.assert_not_called()
+        self.callback(f"ops:via:{identifier}:payping", user=25)
+        self.callback(f"ops:pay:{identifier}", user=25)
+        request.assert_called_once()
+        _, token, body = request.call_args.args
+        self.assertEqual((token, body["amount"]), ("example-secret", 12000))
+        app = callback_app(self.runner, "/verify")
+        def submit(amount):
+            data = dict(clientRefId=body["clientRefId"], paymentRefId=123, paymentCode="abc", amount=amount)
+            raw = urlencode(dict(status=1, data=json.dumps(data))).encode()
+            statuses = []
+            app({"REQUEST_METHOD": "POST", "PATH_INFO": "/verify", "CONTENT_LENGTH": str(len(raw)),
+                 "wsgi.input": BytesIO(raw)}, lambda status, headers: statuses.append(status))
+            return statuses[0]
+        self.assertEqual(submit(1), "400 Bad Request")
+        request.assert_called_once()
+        request.return_value = dict(amount=1, paymentRefId=123)
+        self.assertEqual(submit(12000), "400 Bad Request")
+        request.return_value = dict(amount=12000, paymentRefId=123)
+        self.assertEqual(submit(12000), "200 OK")
+        self.assertEqual(submit(12000), "200 OK")
+        self.assertEqual(request.call_count, 3)
+        with self.sessions() as session:
+            self.assertEqual(session.get(Bill, identifier).tracking, "123")
+
     def test_wallet_verification_and_replay(self):
         from schoolbot.models import Bill
         owner = self.config.admin_id
         self.login_student()
         self.callback("ops:token")
         self.message("wallet-secret", user=owner)
+        self.assertIn(("getWalletTransactions", {"provider_token": "wallet-secret", "page_size": 1}), self.api.calls)
         self.callback("ops:new")
         self.message("شهریه", user=owner)
         self.message("۱۲۰۰۰", user=owner)

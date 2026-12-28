@@ -9,7 +9,7 @@ from sqlalchemy import delete, select
 from . import excel
 from .education import education_date, jalali_day
 from .models import Attendance, Bill, Classroom, Enrollment, Fee, Outbox, RollDelegate, Student
-from .payments import PaymentsMixin, provider
+from .payments import PaymentsMixin, available, label
 from .service import TEHRAN, attendance_label
 
 
@@ -28,11 +28,12 @@ class OperationsMixin(PaymentsMixin):
                 [("تاریخ یا بازهٔ دلخواه", "ops:dates")],
                 [("تعیین یا لغو مسئول با کد ملی", "ops:delegate")]])
             return
-        ready = provider(session, self.config)
+        ready = available(session, self.config)
         rows = [[("➕ تعریف هزینه", "ops:new"), ("گزارش هزینه‌ها", "ops:list:0")]]
         if user == self.config.admin_id:
             rows.append([("تنظیم توکن پرداخت بله", "ops:token")])
-        self.education_say(session, chat, FINANCE + (" | کیف پول متصل" if ready else " | مالک بات باید توکن را ثبت کند."), rows)
+            rows.append([("توکن پی‌پینگ", "ops:payping"), ("درگاه دیگر", "ops:custom")])
+        self.education_say(session, chat, FINANCE + (" | " + "، ".join(map(label, ready)) if ready else " | درگاه فعالی ندارید."), rows)
 
     @staticmethod
     def scope_label(session, ids):
@@ -149,6 +150,8 @@ class OperationsMixin(PaymentsMixin):
             return self.my_bills(session, chat, user, number)
         if action == "pay" and number is not None:
             return self.pay(session, chat, user, number)
+        if action == "via" and len(args) == 2 and re.fullmatch("[0-9]{1,9}", args[0]):
+            return self.pay(session, chat, user, int(args[0]), args[1])
         if not admin:
             return self.say(session, chat, "فقط مدیر مجاز است.")
         if action == "pick" and len(args) == 3 and re.fullmatch("[0-9]{1,7}", args[1]) and re.fullmatch(
@@ -176,11 +179,15 @@ class OperationsMixin(PaymentsMixin):
                    "delegate": "کد ملی دانش‌آموز مسئول را بفرستید.",
                    "title": "عنوان هزینه را وارد کنید (تا ۳۲ نویسه)."}
         if action == "new":
-            if not provider(session, self.config):
-                return self.say(session, chat, "ابتدا مالک بات باید توکن کیف پول را تنظیم کند.")
+            if not available(session, self.config):
+                return self.say(session, chat, "ابتدا مالک بات باید یک درگاه پرداخت فعال کند.")
             action = "title"
         if action == "token" and user == self.config.admin_id:
             prompts["token"] = "توکن پرداخت کیف پول بله را از @botfather بگیرید و اینجا بفرستید. توکن ورود بازو را نفرستید."
+        if action in ("payping", "custom") and user == self.config.admin_id:
+            self.set_state(state, mode="ops_token", gateway=action)
+            return self.say(session, chat, "توکن دریافتی از پنل پی‌پینگ را بفرستید." if action == "payping" else
+                            "نام انگلیسی درگاه و توکن را با فاصله بفرستید؛ نمونه: mybank TOKEN\nفعال‌سازی به اتصال درگاه روی سرور نیاز دارد.")
         if action in prompts:
             self.set_state(state, mode="ops_" + action)
             self.say(session, chat, prompts[action])
@@ -205,7 +212,7 @@ class OperationsMixin(PaymentsMixin):
         d = state.data
         students = session.scalars(select(Student).where(Student.id.in_(d["targets"]), Student.active.is_(True))).all()
         self.set_state(state)
-        if len(students) != len(d["targets"]) or not provider(session, self.config):
+        if len(students) != len(d["targets"]) or not available(session, self.config):
             return self.say(session, chat, "اطلاعات تغییر کرده است؛ دوباره شروع کنید.")
         fee = Fee(title=d["title"], amount=d["amount"], audience=d["scope"])
         session.add(fee)

@@ -1,5 +1,6 @@
 import base64
 import hashlib
+import re
 import secrets
 
 from cryptography.fernet import Fernet, InvalidToken
@@ -9,6 +10,7 @@ from .api import BaleError
 from .education_access import bound_student
 from .models import Bill, Fee, Setting, Student, utcnow
 from .preferences import save_setting
+from .gateways import endpoints, start_payment, resume_payment
 
 
 TOKEN = "wallet:provider"
@@ -27,13 +29,21 @@ def cipher(config):
     return Fernet(base64.urlsafe_b64encode(key))
 
 
-def provider(session, config):
-    row = session.get(Setting, TOKEN)
+def provider(session, config, gateway="bale"):
+    row = session.get(Setting, TOKEN if gateway == "bale" else "wallet:gateway:" + gateway)
     if row:
         try:
             return cipher(config).decrypt(row.value.encode()).decode()
         except InvalidToken:
             return None
+
+
+def available(session, config):
+    return [name for name in ("bale", *endpoints()) if provider(session, config, name)]
+
+
+def label(name):
+    return {"bale": "بله", "payping": "پی‌پینگ"}.get(name, name)
 
 
 def matches(payment, fee):
@@ -43,6 +53,7 @@ def matches(payment, fee):
 
 class PaymentsMixin:
     def wallet_setup(self, session, chat, user, state, text, message):
+        gateway = state.data.get("gateway", "bale")
         self.set_state(state)
         if user != self.config.admin_id:
             return
@@ -50,12 +61,29 @@ class PaymentsMixin:
             self.api.call("deleteMessage", {"chat_id": chat, "message_id": message["message_id"]})
         except BaleError:
             self.say(session, chat, "حذف پیام ممکن نشد؛ لطفاً پیام حاوی توکن را خودتان پاک کنید.")
-        if not text or len(text) > 1024 or any(c.isspace() for c in text):
+        text = text.strip(" \r\n\t\u200e\u200f\u200b\ufeff")
+        if gateway == "custom":
+            gateway, _, text = text.partition(" ")
+            gateway = gateway.lower()
+            if not re.fullmatch("[a-z][a-z0-9_-]{1,29}", gateway) or gateway in ("bale", "custom"):
+                return self.say(session, chat, "نام انگلیسی درگاه و سپس توکن را با یک فاصله بفرستید. از مدیریت مالی دوباره اقدام کنید.")
+            text = text.strip()
+        if gateway != "bale" and text.lower().startswith("bearer "):
+            text = text[7:].strip()
+        if not re.fullmatch(r"[!-~]{1,4096}", text) or text == self.config.token:
             return self.say(session, chat, "توکن نامعتبر است. دوباره از مدیریت مالی اقدام کنید.")
+        if gateway != "bale":
+            save_setting(session, "wallet:gateway:" + gateway, cipher(self.config).encrypt(text.encode()).decode())
+            self.audit(session, user, "gateway_configured", gateway=gateway)
+            info = ("اعتبار توکن هنگام ساخت لینک بررسی می‌شود." if gateway in endpoints() else
+                    "برای فعال شدن، آدرس بازگشت HTTPS و اتصال درگاه باید روی سرور تنظیم شود.")
+            return self.say(session, chat, f"توکن {label(gateway)} ذخیره شد. {info}")
         try:
-            self.api.call("getWalletBalance", {"provider_token": text})
-        except BaleError:
-            return self.say(session, chat, "بله توکن را تأیید نکرد. تنظیم قبلی تغییر نکرد.")
+            self.api.call("getWalletTransactions", {"provider_token": text, "page_size": 1})
+        except BaleError as error:
+            reason = ("بررسی فعلاً ممکن نیست؛ کمی بعد دوباره تلاش کنید." if error.code == 429 or error.code >= 500
+                      else "توکن پرداخت و اتصال کیف پول به همین بازو را در @botfather بررسی کنید.")
+            return self.say(session, chat, f"خطای بله ({error.code}). {reason} تنظیم قبلی تغییر نکرد.")
         if provider(session, self.config) != text:
             for bill in session.scalars(select(Bill).where(Bill.checkout.is_(None), Bill.paid_at.is_(None))):
                 bill.payload = secrets.token_hex(24)
@@ -80,24 +108,33 @@ class PaymentsMixin:
             rows.append([("بعدی", f"ops:mine:{page+1}")])
         self.education_say(session, chat, "پرداخت‌های من" if items else "صورت‌حسابی ندارید.", rows or None)
 
-    def pay(self, session, chat, user, identifier):
+    def pay(self, session, chat, user, identifier, gateway=None):
         student = bound_student(session, user, chat)
-        bill = session.get(Bill, identifier)
+        bill = session.get(Bill, identifier, with_for_update=True)
         if not student or not bill or bill.student_id != student.id:
             return self.say(session, chat, "صورت‌حساب در دسترس نیست.")
         fee = session.get(Fee, bill.fee_id)
         if bill.paid_at:
             return self.say(session, chat, f"✅ {fee.title} | {fee.amount:,} تومان\nپیگیری: {bill.tracking}")
         if bill.checkout:
+            if bill.checkout.startswith("ext:"):
+                return resume_payment(self, session, chat, user, bill, fee)
             result = self.api.call("inquireTransaction", {"transaction_id": bill.checkout})
             if (not isinstance(result, dict) or result.get("id") != bill.checkout
                     or result.get("status") not in ("failed", "rejected")):
                 return self.say(session, chat, "در انتظار تأیید نهایی بله؛ دوباره پرداخت نکنید.\nشناسه: " + bill.checkout)
             bill.checkout = bill.payer = None
             bill.payload = secrets.token_hex(24)
-        token = provider(session, self.config)
-        if not fee.active or not token:
+        choices = available(session, self.config)
+        if not fee.active or not choices or (gateway and gateway not in choices):
             return self.say(session, chat, "پرداخت فعلاً بسته است. با مدیریت تماس بگیرید.")
+        if not gateway and len(choices) > 1:
+            return self.education_say(session, chat, f"{fee.title} | {fee.amount:,} تومان\nدرگاه را انتخاب کنید.",
+                                      [[(label(name), f"ops:via:{identifier}:{name}")] for name in choices])
+        gateway = gateway or choices[0]
+        token = provider(session, self.config, gateway)
+        if gateway != "bale":
+            return start_payment(self, session, chat, user, bill, fee, gateway, token)
         try:
             self.api.call("sendInvoice", {
                 "chat_id": chat, "title": fee.title, "description": f"{fee.title} | {fee.amount:,} تومان",
@@ -111,7 +148,7 @@ class PaymentsMixin:
         if not isinstance(query, dict):
             return
         tx = query.get("id")
-        if not isinstance(tx, str) or not 0 < len(tx) <= 255:
+        if not isinstance(tx, str) or not 0 < len(tx) <= 255 or tx.startswith("ext:"):
             return
         sender = query.get("from")
         user = sender.get("id") if isinstance(sender, dict) else None
@@ -137,7 +174,7 @@ class PaymentsMixin:
         if not isinstance(payment, dict):
             return
         tx = payment.get("telegram_payment_charge_id")
-        if not isinstance(tx, str) or not tx:
+        if not isinstance(tx, str) or not tx or tx.startswith("ext:"):
             return
         bill = session.scalar(select(Bill).where(Bill.checkout == tx).with_for_update())
         if not bill or bill.paid_at or bill.payer != user or bill.payload != payment.get("invoice_payload"):
