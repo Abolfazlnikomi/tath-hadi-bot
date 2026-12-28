@@ -13,7 +13,7 @@ from .consultations import ConsultationsMixin
 from .education import EducationMixin
 from .education_access import (
     ATTENDANCE_STAFF_BUTTON, ID_MAX, MENTOR_ADMIN, MENTOR_PANEL, attendance_only, bound_student, identifiers, mentor_active,
-    record_mentor_entry,
+    delegated_classes, record_mentor_entry,
 )
 from .education_models import GuardianAccount, MentorRegistration
 from .features import (
@@ -24,9 +24,10 @@ from .features import (
 from .meetings import MeetingsMixin
 from .mentor_registration import MENTOR_LOGIN_MODE, STUDENT_LOGIN_BUTTON, MentorRegistrationMixin
 from .models import (
-    Attendance, Audit, Classroom, Conversation, Discount, Enrollment, GlobalDiscount, LoginThrottle, Outbox, Setting,
+    Attendance, Audit, Bill, Classroom, Conversation, Discount, Enrollment, GlobalDiscount, LoginThrottle, Outbox, Setting,
     Student, utcnow,
 )
+from .operations import OperationsMixin, FINANCE, PAYMENTS, ROLLS
 from .parent_meetings import MENTOR_MEETING_BUTTON, PARENT_BUTTON, ParentMeetingsMixin, local_time
 from .planning import PLAN_BUTTON, PlanningMixin
 from .preferences import is_admin, records_button, records_title, save_setting
@@ -71,6 +72,7 @@ STUDENT_MENU = [
     [CONTACT_BUTTON, REFRESH_BUTTON],
 ]
 ADMIN_MENU = [
+    [FINANCE, ROLLS],
     ["🏫 کلاس‌ها", "➕ ایجاد کلاس"],
     [MENTOR_PANEL, "👤 مدیریت دانش‌آموز"],
     ["📅 جلسات", CONSULTATION_BUTTON],
@@ -93,7 +95,7 @@ def reply(admin=False):
             "resize_keyboard": True}
 
 
-class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, ParentMeetingsMixin, SmartRemindersMixin,
+class Bot(OperationsMixin, MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, ParentMeetingsMixin, SmartRemindersMixin,
           ConsultationsMixin, PlanningMixin, SurveyMixin, BackupMixin, StudentProfilesMixin):
     def __init__(self, config, api):
         self.config = config
@@ -132,8 +134,13 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
 
     def menu(self, session, admin=False, user_id=None):
         markup = reply(admin)
+        if not admin and user_id is not None and session.scalar(select(Bill.id).join(Student).where(
+                Student.bale_user_id == user_id, Student.active.is_(True)).limit(1)):
+            markup["keyboard"].append([{"text": PAYMENTS}])
         if not admin and user_id is not None and mentor_active(session, user_id):
             markup["keyboard"].extend(self.mentor_menu(session, user_id)["keyboard"][:1])
+        elif not admin and delegated_classes(session, user_id):
+            markup["keyboard"].append([{"text": MENTOR_PANEL}])
         markup["keyboard"] = [
             [button for button in row if enabled(session, TEXT_FEATURES.get(button["text"], ""))
              and (button["text"] != MY_MEETINGS_BUTTON or enabled(session, "meetings"))]
@@ -251,6 +258,9 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
         ]))
 
     def handle(self, session, update):
+        if "pre_checkout_query" in update:
+            self.checkout(session, update["pre_checkout_query"])
+            return
         callback = update.get("callback_query")
         if callback is not None and not isinstance(callback, dict):
             return
@@ -265,6 +275,10 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
         if type(user_id) is not int or type(chat_id) is not int or chat.get("type") != "private":
             return
         admin = is_admin(session, user_id, self.config.admin_id)
+        if not callback and "successful_payment" in message:
+            if not any(key.startswith("forward_") for key in message):
+                self.settle(session, user_id, chat_id, message["successful_payment"])
+            return
         attendance_staff = not admin and attendance_only(session, user_id)
         if user_id == self.config.admin_id:
             setting = session.get(Setting, "admin_chat_id")
@@ -309,6 +323,9 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
                 return
             if state.data.get("mode") == "rsvp_reason" and not data.startswith(("mr:", "pf:r:", "mf:r:")):
                 self.say(session, chat_id, "ابتدا علت عدم حضور را بنویسید.")
+                return
+            if data.startswith("ops:"):
+                self.operations_callback(session, chat_id, user_id, state, admin, data)
                 return
             if data.startswith("gp:"):
                 self.plan_callback(session, chat_id, user_id, state, admin, data)
@@ -464,7 +481,7 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
             return
         mentor = not admin and mentor_active(session, user_id)
         if text in (MENTOR_PANEL, ATTENDANCE_STAFF_BUTTON, "/attendance"):
-            if admin or mentor:
+            if admin or mentor or delegated_classes(session, user_id):
                 self.education_classes(session, chat_id, user_id, state, admin)
             else:
                 self.say(session, chat_id, "دسترسی به پنل آموزشی مجاز نیست.")
@@ -499,6 +516,13 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
                     self.education_guardian_command(session, chat_id, user_id, True)
                 else:
                     self.say(session, chat_id, STUDENT_ID_PROMPT, {"remove_keyboard": True})
+            return
+        if text == PAYMENTS or (admin and text in (FINANCE, ROLLS)):
+            self.set_state(state)
+            self.operations_menu(session, chat_id, user_id, state, text)
+            return
+        if admin and state.data.get("mode", "").startswith("ops_"):
+            self.operations_message(session, chat_id, user_id, state, text, message)
             return
         if state.data.get("mode", "").startswith("education_"):
             self.education_message(session, chat_id, user_id, state, admin, text)
@@ -1000,8 +1024,9 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
             self.contacts(session, chat_id)
             return
         if text == "📢 پیام همگانی":
-            self.set_state(state, mode="broadcast", classroom_id=None)
-            self.say(session, chat_id, "یک پیام متنی یا رسانه‌ای بفرستید. پیش از ارسال نهایی تأیید می‌گیرید.")
+            self.set_state(state, mode="broadcast", classroom_id=None, purpose="broadcast",
+                           selected=[], key=secrets.token_hex(6))
+            self.choose_classes(session, chat_id, state)
             return
         if text == "👤 مدیریت دانش‌آموز":
             self.set_state(state, mode="student_lookup")
@@ -1187,7 +1212,8 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
             nonce = secrets.token_hex(8)
             self.set_state(state, mode="confirm_broadcast", nonce=nonce, classroom_id=classroom_id,
                            source_chat_id=chat_id, source_message_id=message["message_id"])
-            self.say(session, chat_id, f"پیام به {count} دانش‌آموز فعال و متصل ارسال شود؟",
+            scope = self.scope_label(session, classroom_id)
+            self.say(session, chat_id, f"مخاطبان: {scope}\nپیام به {count} دانش‌آموز فعال و متصل ارسال شود؟",
                      inline([[("تأیید ارسال", f"confirm:{nonce}"), ("لغو", "cancel")]]))
         elif mode in ("student_lookup", "remove"):
             try:
@@ -1225,7 +1251,8 @@ class Bot(MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, Pa
     def recipients(self, session, classroom_id):
         statement = select(Student.chat_id).where(Student.active.is_(True), Student.chat_id.is_not(None))
         if classroom_id is not None:
-            statement = statement.join(Enrollment).where(Enrollment.classroom_id == classroom_id)
+            ids = classroom_id if isinstance(classroom_id, list) else [classroom_id]
+            statement = statement.join(Enrollment).where(Enrollment.classroom_id.in_(ids))
         return list(session.scalars(statement.distinct()))
 
     def callback(self, session, chat_id, user_id, state, data):

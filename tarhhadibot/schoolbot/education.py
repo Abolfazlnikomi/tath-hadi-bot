@@ -7,7 +7,7 @@ from sqlalchemy import select
 from . import excel
 from .education_access import (
     FULL_ACCESS_LABEL, ID_MAX, PERMISSIONS, active_member, class_access, class_member, class_students,
-    family_recipients, identifiers, mentor_active, record_mentor_entry,
+    family_recipients, identifiers, mentor_active, record_mentor_entry, delegated_classes, delegate_only,
 )
 from .education_admin import ADMIN_ROUTES, EducationAdminMixin
 from .education_attendance import ATTENDANCE_ROUTES, EducationAttendanceMixin
@@ -128,7 +128,9 @@ class EducationMixin(EducationAdminMixin, EducationAttendanceMixin, EducationHom
         query = select(Classroom).order_by(Classroom.id)
         if not admin:
             record_mentor_entry(session, user_id)
-            query = query.join(MentorClass).where(MentorClass.mentor_id == user_id)
+            assigned = select(MentorClass.classroom_id).where(MentorClass.mentor_id == user_id)
+            query = query.where(Classroom.id.in_(delegated_classes(session, user_id)) |
+                                (Classroom.id.in_(assigned) if mentor_active(session, user_id) else False))
         controls = [("مدیریت مربیان", "ed:manage:0")] if admin else []
         if admin and enabled(session, "attendance") and enabled(session, "attendance_history"):
             controls.append(("غایبان هفته قبل | همهٔ کلاس‌ها", "ed:weekall:0"))
@@ -154,6 +156,10 @@ class EducationMixin(EducationAdminMixin, EducationAttendanceMixin, EducationHom
                 return False
             return operation != "student_add" or self.allow(session, chat_id, ["students"])
         if operation in OPERATION_FEATURE:
+            if (not admin and OPERATION_FEATURE[operation] == "attendance"
+                    and delegate_only(session, user_id, data["classroom_id"])
+                    and (operation != "roll" or data.get("history"))):
+                return False
             if operation == "roll" and data.get("history") and not self.allow(session, chat_id, ["attendance_history"]):
                 return False
             return self.education_allowed(session, chat_id, user_id, data["classroom_id"], OPERATION_FEATURE[operation])
@@ -161,7 +167,7 @@ class EducationMixin(EducationAdminMixin, EducationAttendanceMixin, EducationHom
 
     def education_callback(self, session, chat_id, user_id, state, admin, payload):
         _, action, *args = payload.split(":")
-        if not (admin or mentor_active(session, user_id)):
+        if not (admin or mentor_active(session, user_id) or delegated_classes(session, user_id)):
             self.say(session, chat_id, "دسترسی به پنل آموزشی مجاز نیست.")
             return
         if action in ("weekall", "weekallxlsx"):
@@ -217,6 +223,11 @@ class EducationMixin(EducationAdminMixin, EducationAttendanceMixin, EducationHom
             return
         if not admin:
             record_mentor_entry(session, user_id)
+            if feature == "attendance" and delegate_only(session, user_id, values[0]):
+                if action == "attendance":
+                    action = "roll"
+                elif action != "roll":
+                    return self.say(session, chat_id, "فقط ثبت حضور و غیاب امروز مجاز است.")
         self.set_state(state)
         classroom = session.get(Classroom, values[0])
         classroom_id = classroom.id

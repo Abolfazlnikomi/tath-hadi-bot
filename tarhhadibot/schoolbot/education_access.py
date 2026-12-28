@@ -4,7 +4,7 @@ from sqlalchemy import select
 
 from .education_models import GuardianAccount, GuardianLink, Mentor, MentorClass, FamilyMessage, Homework, HomeworkSubmission
 from .features import enabled
-from .models import Classroom, Enrollment, Student, utcnow
+from .models import Classroom, Enrollment, Student, RollDelegate, utcnow
 from .preferences import is_admin
 
 
@@ -71,10 +71,26 @@ def mentor_active(session, user_id):
     return mentor is not None and mentor.active and (not mentor.attendance_only or enabled(session, "attendance_staff"))
 
 
+def delegated_classes(session, user_id):
+    if user_id is None or not enabled(session, "attendance_staff") or not enabled(session, "attendance"):
+        return []
+    return list(session.scalars(select(RollDelegate.classroom_id).join(Student).where(
+        Student.active.is_(True), Student.bale_user_id == user_id, Student.chat_id.is_not(None))))
+
+
+def delegate_only(session, user_id, classroom_id):
+    if classroom_id not in delegated_classes(session, user_id):
+        return False
+    assignment = session.get(MentorClass, (user_id, classroom_id))
+    return not (mentor_active(session, user_id) and assignment and assignment.permissions & PERMISSIONS["attendance"][0])
+
+
 def class_access(session, owner_id, user_id, classroom_id, feature=None):
     if session.get(Classroom, classroom_id) is None:
         return False
     if is_admin(session, user_id, owner_id):
+        return True
+    if feature in (None, "attendance") and classroom_id in delegated_classes(session, user_id):
         return True
     if not mentor_active(session, user_id):
         return False

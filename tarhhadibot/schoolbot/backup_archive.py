@@ -14,7 +14,7 @@ from .models import Base, Setting
 
 SUFFIX = ".schoolbackup.age"
 EXCLUDED = {"inbox", "outbox", "conversations"}
-PROTECTED_KEYS = ("admin:", "admin_chat:", "backup_confirmed:", "backup_reminded:")
+PROTECTED_KEYS = ("admin:", "admin_chat:", "backup_confirmed:", "backup_reminded:", "wallet:")
 MAX_PLAINTEXT = 32 * 1024 * 1024
 
 
@@ -66,7 +66,9 @@ def encode_date(value):
 def snapshot_archive(session, config):
     _, recipient, key = signing_key(config)
     def read_tables(connection):
-        return {table.name: [dict(row) for row in connection.execute(select(table)).mappings()] for table in tables()}
+        return {table.name: [dict(row) for row in connection.execute(select(table)).mappings()
+                             if table.name != "settings" or not row["key"].startswith("wallet:")]
+                for table in tables()}
 
     if session.get_bind().dialect.name == "postgresql":
         with session.get_bind().connect().execution_options(isolation_level="REPEATABLE READ") as connection:
@@ -96,6 +98,8 @@ def archive_rows(config, encrypted):
         archive = json.loads(content)
         records = archive["tables"]
         known = {table.name: table for table in tables()}
+        for name in ("fees", "bills", "roll_delegates"):
+            records.setdefault(name, [])
         if archive["version"] != 1 or set(records) != set(known):
             raise ValueError
         for table_name, rows in records.items():

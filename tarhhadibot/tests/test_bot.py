@@ -2704,6 +2704,98 @@ class BotTests(unittest.TestCase):
             self.assertEqual((newcomer.phone, newcomer.father_phone, newcomer.mother_phone), ("", None, None))
             self.assertIsNotNone(session.get(Enrollment, (self.class_id, newcomer.id)))
 
+    def test_selected_broadcast_deduplicates_and_excludes_other_classes(self):
+        self.login_student()
+        owner = self.config.admin_id
+        with self.sessions.begin() as session:
+            other = Classroom(title="علوم")
+            outside = Classroom(title="فارسی")
+            second = Student(national_id="0099999999", full_name="آزمون", phone="09123456789", bale_user_id=90, chat_id=90)
+            session.add_all([other, outside, second])
+            session.flush()
+            other_id = other.id
+            session.add_all([Enrollment(student_id=self.student_id, classroom_id=other_id),
+                             Enrollment(student_id=second.id, classroom_id=outside.id)])
+        self.message("📢 پیام همگانی", user=owner)
+        with self.sessions() as session:
+            key = session.get(Conversation, owner).data["key"]
+        for action in (self.class_id, other_id, "done"):
+            self.callback(f"ops:pick:{key}:0:{action}")
+        self.message("اطلاعیه", user=owner)
+        self.callback("confirm:" + self.current_nonce())
+        with self.sessions() as session:
+            copies = session.scalars(select(Outbox).where(Outbox.method == "copyMessage"))
+            self.assertEqual([m.payload["chat_id"] for m in copies], [25])
+
+    def test_wallet_verification_and_replay(self):
+        from schoolbot.models import Bill
+        owner = self.config.admin_id
+        self.login_student()
+        self.callback("ops:token")
+        self.message("wallet-secret", user=owner)
+        self.callback("ops:new")
+        self.message("شهریه", user=owner)
+        self.message("۱۲۰۰۰", user=owner)
+        def click(label):
+            buttons = self.last_payload_for(owner)["reply_markup"]["inline_keyboard"]
+            self.callback(next(b["callback_data"] for row in buttons for b in row if label in b["text"]))
+        click("همه")
+        click("ثبت و اطلاع")
+        with self.sessions() as session:
+            identifier = session.scalar(select(Bill.id))
+            self.assertNotIn("wallet-secret", session.get(Setting, "wallet:provider").value)
+        self.callback(f"ops:pay:{identifier}", user=26)
+        self.assertFalse(any(m == "sendInvoice" for m, _ in self.api.calls))
+        self.callback(f"ops:pay:{identifier}", user=25)
+        invoice = self.api.calls[-1][1]
+        self.assertEqual(invoice["prices"][0]["amount"], 120000)
+        base = dict(currency="IRR", total_amount=120000, invoice_payload=invoice["payload"])
+        for payer, amount, ok in [(26, 120000, False), (25, 12000, False), (25, 120000, True)]:
+            self.counter += 1
+            self.runner.ingest([{"update_id": self.counter, "pre_checkout_query": {
+                **base, "id": "tx", "from": {"id": payer}, "total_amount": amount}}])
+            self.runner.process_one()
+            self.assertIs(self.api.calls[-1][1]["ok"], ok)
+        receipt = dict(**base, telegram_payment_charge_id="tx", provider_payment_charge_id="ref")
+        result = dict(id="tx", amount=120000, userID=25, status="failed", provider_payment_charge_id="ref")
+        self.api.call = lambda method, payload: result
+        self.message(None, successful_payment=receipt)
+        result["status"] = "paid"
+        self.message(None, successful_payment={**receipt, "total_amount": 1})
+        self.message(None, successful_payment=receipt, forward_date=123)
+        with self.sessions() as session:
+            self.assertIsNone(session.get(Bill, identifier).paid_at)
+        self.message(None, successful_payment=receipt)
+        self.message(None, successful_payment=receipt)
+        with self.sessions() as session:
+            self.assertEqual(session.get(Bill, identifier).tracking, "ref")
+            self.assertEqual(sum("پرداخت موفقیت" in x.payload.get("text", "") for x in session.scalars(select(Outbox))), 1)
+        self.callback("ops:export:1")
+        with self.sessions() as session:
+            self.assertTrue(session.scalar(select(Outbox).where(Outbox.method == "sendDocument")))
+
+    def test_student_delegate_and_weekly_report(self):
+        owner = self.config.admin_id
+        self.callback("ops:delegate")
+        self.message("0012345678", user=owner)
+        with self.sessions() as session:
+            key = session.get(Conversation, owner).data["key"]
+        self.callback(f"ops:pick:{key}:0:{self.class_id}")
+        self.callback(f"ops:pick:{key}:0:done")
+        self.login_student()
+        self.message("/refresh")
+        self.assertIn("🎓 پنل آموزشی", self.button_texts(self.last_payload_for(25)))
+        self.callback(f"ed:absences:{self.class_id}:0", user=25)
+        self.assertIn("فقط ثبت", self.latest_text())
+        self.callback(f"ed:attendance:{self.class_id}:0", user=25)
+        self.assertIn("انتخاب نشده", self.latest_text())
+        with self.sessions.begin() as session:
+            day, jalali = excel.today()
+            session.add(Attendance(classroom_id=self.class_id, student_id=self.student_id, status="حاضر",
+                                   session_date=day, jalali_date=jalali))
+        self.callback("ops:week:0")
+        self.assertIn("دانش آموز — حاضر", self.latest_text())
+
     def test_broadcast_media_confirm_deduplicated(self):
         self.login_student()
         self.message("📢 پیام همگانی", user=self.config.admin_id)

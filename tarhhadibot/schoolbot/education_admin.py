@@ -51,6 +51,7 @@ class EducationAdminMixin:
                                                 f"ed:mentor:{mentor.user_id}"),
                                 [("➕ ثبت‌نام مربیان با اکسل", "ed:uploadmentor"), ("ثبت دستی مربی", "ed:add"),
                                  ENTERED_MENTORS, PENDING_MENTORS, ("ثبت مربی با شناسه بله", "ed:addbyid"),
+                                 ("مسئول دانش‌آموز با کد ملی", "ops:delegate"),
                                  ("ثبت‌نام جداگانهٔ مسئول حضور و غیاب", "ed:addattendance"), ("🎓 کلاس‌ها", "ed:classes:0"),
                                  ("بازگشت به تنظیمات و دسترسی‌ها", "settings:menu")])
             return

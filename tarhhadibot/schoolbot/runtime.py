@@ -10,6 +10,7 @@ from sqlalchemy.orm import sessionmaker
 from .api import BaleAPI, BaleError
 from .backups import BACKUP_METHOD, BackupError, backup_document, schedule_backup_reminders, valid_backup_delivery
 from .bot import Bot
+from .payments import valid_bill_notice, cipher
 from .coins import coin_delivery_payload, deliver_coin_gif
 from .config import Config
 from .consultation_models import migrate_consultation_bookings
@@ -135,6 +136,11 @@ class Runner:
             offset = int(cursor.value) if cursor else 0
             for identifier, update in received.items():
                 if identifier >= offset and session.get(Inbox, identifier) is None:
+                    msg = update.get("message")
+                    if (isinstance(msg, dict) and isinstance(msg.get("from"), dict)
+                            and msg["from"].get("id") == self.config.admin_id and isinstance(msg.get("text"), str)):
+                        encrypted = cipher(self.config).encrypt(msg["text"].encode()).decode()
+                        update = {**update, "message": {**msg, "text": None}, "_owner_text": encrypted}
                     session.add(Inbox(update_id=identifier, payload=update))
             if received:
                 offset = max(offset, max(received) + 1)
@@ -154,11 +160,16 @@ class Runner:
             with self.sessions.begin() as session:
                 inbox = session.scalar(select(Inbox).where(
                     Inbox.status == "pending", Inbox.available_at <= utcnow(),
-                ).order_by(Inbox.update_id).limit(1))
+                ).order_by(Inbox.payload["pre_checkout_query"]["id"].as_string().is_not(None).desc(),
+                           Inbox.update_id).limit(1))
                 if inbox is None:
                     return False
                 identifier = inbox.update_id
-                self.bot.handle(session, inbox.payload)
+                update = inbox.payload
+                if "_owner_text" in update:
+                    body = cipher(self.config).decrypt(update["_owner_text"].encode()).decode()
+                    update = {**update, "message": {**update["message"], "text": body}}
+                self.bot.handle(session, update)
                 inbox.status = "done"
                 inbox.payload = {}
             return True
@@ -172,12 +183,14 @@ class Runner:
                     inbox.attempts += 1
                 delay = getattr(error, "retry_after", None) or min(300, 2 ** min(inbox.attempts, 8))
                 inbox.available_at = utcnow() + timedelta(seconds=delay)
-                if inbox.attempts >= 5:
+                payment_message = inbox.payload.get("message")
+                receipt = isinstance(payment_message, dict) and "successful_payment" in payment_message
+                if inbox.attempts >= (30 if receipt else 5):
                     inbox.status = "failed"
                     setting = session.get(Setting, "admin_chat_id")
                     admin_chat = int(setting.value) if setting else self.config.admin_id
                     self.bot.say(session, admin_chat,
-                                 f"پردازش رویداد {identifier} پس از ۵ تلاش ناموفق متوقف شد. لاگ سرور را بررسی کنید؛ درخواست را دوباره بفرستید.")
+                                 f"پردازش رویداد {identifier} پس از {inbox.attempts} تلاش ناموفق متوقف شد. لاگ سرور را بررسی کنید.")
             return True
 
     def deliver_one(self):
@@ -213,6 +226,9 @@ class Runner:
                         and not valid_backup_delivery(session, self.config, message))
                     or (key.startswith("csreport:") and not valid_consultation_delivery(session, message, self.config.admin_id))
                     or (key.startswith("csnotice:") and not valid_consultation_notice(session, message, self.config.admin_id))
+                    or (key.startswith("billnotice:") and not valid_bill_notice(session, key, message.payload["chat_id"]))
+                    or (key.startswith("financial:") and not (
+                        is_admin(session, int(key.split(":")[1]), self.config.admin_id) and enabled(session, "excel")))
                     or (key.startswith("edweekly:") and not (
                         is_admin(session, int(key.split(":")[1]), self.config.admin_id)
                         and all(enabled(session, flag) for flag in ("attendance", "attendance_history", "excel"))))

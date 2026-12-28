@@ -46,6 +46,34 @@ class Enrollment(Base):
     student_id: Mapped[int] = mapped_column(ForeignKey("students.id"), primary_key=True)
 
 
+class RollDelegate(Base):
+    __tablename__ = "roll_delegates"
+    student_id: Mapped[int] = mapped_column(ForeignKey("students.id", ondelete="CASCADE"), primary_key=True)
+    classroom_id: Mapped[int] = mapped_column(ForeignKey("classrooms.id", ondelete="CASCADE"), primary_key=True)
+
+
+class Fee(Base):
+    __tablename__ = "fees"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    title: Mapped[str] = mapped_column(String(32))
+    amount: Mapped[int] = mapped_column(BigInteger, CheckConstraint("amount > 0"))
+    audience: Mapped[str] = mapped_column(Text)
+    active: Mapped[bool] = mapped_column(default=True)
+
+
+class Bill(Base):
+    __tablename__ = "bills"
+    __table_args__ = (UniqueConstraint("fee_id", "student_id"),)
+    id: Mapped[int] = mapped_column(primary_key=True)
+    fee_id: Mapped[int] = mapped_column(ForeignKey("fees.id"))
+    student_id: Mapped[int | None] = mapped_column(ForeignKey("students.id", ondelete="SET NULL"), index=True)
+    payload: Mapped[str] = mapped_column(String(64), unique=True)
+    checkout: Mapped[str | None] = mapped_column(String(255), unique=True)
+    payer: Mapped[int | None] = mapped_column(BigInteger)
+    tracking: Mapped[str | None] = mapped_column(String(255))
+    paid_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
 class Attendance(Base):
     __tablename__ = "attendance"
     __table_args__ = (UniqueConstraint("classroom_id", "student_id", "session_date"),)
