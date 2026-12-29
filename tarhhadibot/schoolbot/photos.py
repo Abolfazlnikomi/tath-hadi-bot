@@ -1,0 +1,757 @@
+"""Private photo archive. Only the manager can publish an association."""
+
+from secrets import token_hex
+from zipfile import BadZipFile
+from PIL.Image import DecompressionBombError
+from .api import BaleError
+from sqlalchemy import (
+    Column,
+    Integer,
+    BigInteger,
+    Text,
+    Boolean,
+    JSON,
+    DateTime,
+    ForeignKey,
+    select,
+)
+from .models import Base, Student, Classroom, Setting, utcnow
+from .education_models import GuardianAccount, GuardianLink, MentorClass
+from .education_access import (
+    bound_student,
+    class_students,
+    class_access,
+    family_recipients,
+    mentor_active,
+    attendance_only,
+)
+from .features import enabled
+from .preferences import is_admin
+from .photo_files import (
+    LIMIT,
+    MB,
+    clean,
+    normal,
+    inspect_image,
+    match_zip,
+    attachment,
+    export_zip,
+    report,
+)
+
+PHOTO = "📸 عکس من"
+
+
+class Topic(Base):
+    __tablename__ = "photo_topics"
+    id = Column(Integer, primary_key=True)
+    name = Column(Text, nullable=False)
+    rooms = Column(JSON, nullable=False)
+    family = Column(Boolean, default=False)
+    receive = Column(Boolean, default=False)
+    staff = Column(Boolean, default=False)
+    closed = Column(Boolean, default=False)
+
+
+class Picture(Base):
+    __tablename__ = "school_photos"
+    id = Column(Integer, primary_key=True)
+    topic = Column(
+        ForeignKey("photo_topics.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    room = Column(ForeignKey("classrooms.id", ondelete="CASCADE"), nullable=False)
+    student = Column(
+        ForeignKey("students.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    actor = Column(BigInteger, nullable=False)
+    source = Column(Text, nullable=False)
+    ref = Column(Text, nullable=False)
+    kind = Column(Text, nullable=False)
+    size = Column(Integer, nullable=False)
+    caption = Column(Text, nullable=False)
+    public = Column(Boolean, default=False)
+    shared = Column(Boolean, default=False)
+    created = Column(DateTime(timezone=True), default=utcnow)
+
+
+def photo_menu(s, u, admin):
+    if not enabled(s, "photos"):
+        return False
+    if admin:
+        return True
+    if not u:
+        return False
+    return bool(
+        (
+            enabled(s, "photos_staff")
+            and mentor_active(s, u)
+            and not attendance_only(s, u)
+        )
+        or (
+            enabled(s, "photos_family")
+            and (
+                s.get(GuardianAccount, u)
+                or s.scalar(
+                    select(Student.id).where(
+                        Student.bale_user_id == u, Student.active.is_(True)
+                    )
+                )
+            )
+        )
+    )
+
+
+def children(s, u, c):
+    x = bound_student(s, u, c)
+    ids = {x.id} if x else set()
+    g = s.get(GuardianAccount, u)
+    if g and g.chat_id == c:
+        ids.update(
+            s.scalars(
+                select(GuardianLink.student_id).where(GuardianLink.guardian_id == u)
+            )
+        )
+    return ids
+
+
+def role_allowed(s, owner, u, c, t, r, role):
+    if not t or r not in t.rooms or not s.get(Classroom, r) or not enabled(s, "photos"):
+        return False
+    if role == "admin":
+        return is_admin(s, u, owner)
+    if role == "staff":
+        return (
+            t.staff
+            and enabled(s, "photos_staff")
+            and class_access(s, owner, u, r, "photos")
+        )
+    return (
+        role == "family"
+        and t.family
+        and enabled(s, "photos_family")
+        and bool(children(s, u, c))
+    )
+
+
+def visible(p, role, u, ids):
+    if p.student not in ids:
+        return False
+    return (
+        role == "admin"
+        or (role == "family" and p.public)
+        or (role == "staff" and p.shared)
+        or (p.actor == u and p.source == role)
+    )
+
+
+def valid_media(s, owner, payload):
+    uid, role, pid, ref = payload["_photo_guard"]
+    c = payload["chat_id"]
+    if role != "admin" and s.scalar(
+        select(Student.id).where(Student.bale_user_id == uid, Student.active.is_(False))
+    ):
+        return False
+    p = s.get(Picture, pid)
+    if (
+        not p
+        or p.ref != ref
+        or not role_allowed(s, owner, uid, c, s.get(Topic, p.topic), p.room, role)
+    ):
+        return False
+    ids = set(s.scalars(class_students(p.room).with_only_columns(Student.id)))
+    if role == "family":
+        ids &= children(s, uid, c)
+    return visible(p, role, uid, ids)
+
+
+class Invalid(ValueError):
+    pass
+
+
+def check(ok):
+    if not ok:
+        raise Invalid()
+
+
+def photo_route(bot, s, c, u, state, admin, key, msg=None):
+    try:
+        with s.begin_nested():
+            return _route(bot, s, c, u, state, admin, key, msg)
+    except (
+        ValueError,
+        BadZipFile,
+        OSError,
+        SyntaxError,
+        DecompressionBombError,
+        BaleError,
+        RuntimeError,
+        NotImplementedError,
+    ):
+        bot.set_state(state)
+        bot.say(
+            s,
+            c,
+            "فایل نامعتبر یا خارج از محدودیت است یا انتقال در بله انجام نشد. آرشیو تغییر نکرد. برای تلاش دوباره /photos را بزنید.",
+        )
+
+
+def _route(bot, s, c, u, state, admin, key, msg):
+    prev = state.data
+    owner = bot.config.admin_id
+    actions = {}
+    buttons = []
+    nonce = token_hex(6)
+
+    def btn(title, op, **kw):
+        k = str(len(actions))
+        actions[k] = dict(op=op, **kw)
+        buttons.append([{"text": title[:60], "callback_data": f"px:{nonce}:{k}"}])
+
+    def show(text, prompt=None):
+        if key != "home" or prompt:
+            buttons.append(
+                [{"text": "📸 بازگشت به موضوعات", "callback_data": "px:home"}]
+            )
+        bot.set_state(
+            state,
+            mode="px",
+            nonce=nonce,
+            buttons=actions,
+            prompt=prompt,
+            chat=c,
+            admin=admin,
+        )
+        bot.say(s, c, text, {"inline_keyboard": buttons})
+
+    def page(items, d):
+        i = max(0, int(d.get("page", 0)))
+        start = i * 10
+        if i:
+            btn("◀️ قبلی", **{**d, "page": i - 1})
+        if start + 10 < len(items):
+            btn("بعدی ▶️", **{**d, "page": i + 1})
+        return items[start : start + 10]
+
+    def notify(chat):
+        if chat:
+            bot.queue(
+                s,
+                "sendMessage",
+                {
+                    "chat_id": chat,
+                    "text": "📸 بخش عکس من را بررسی کنید.",
+                    "reply_markup": {
+                        "inline_keyboard": [
+                            [{"text": PHOTO, "callback_data": "px:home"}]
+                        ]
+                    },
+                },
+            )
+
+    try:
+        check(photo_menu(s, u, admin))
+        d = {"op": "home"}
+        if key != "home":
+            check(
+                prev.get("mode") == "px"
+                and prev.get("admin") == admin
+                and prev.get("chat") == c
+            )
+            if msg is not None:
+                d = prev.get("prompt")
+            else:
+                prefix, _, idx = key.partition(":")
+                check(prefix == prev.get("nonce"))
+                d = prev["buttons"].get(idx)
+            if not d:
+                if msg is not None and not msg.get("photo") and not msg.get("document"):
+                    bot.set_state(state)
+                    return bot.handle(s, {"message": msg})
+                raise Invalid()
+        op = d["op"]
+        text = ((msg or {}).get("text") or "").strip()
+        rooms = list(s.scalars(select(Classroom).order_by(Classroom.title)))
+        if op == "home":
+            if admin:
+                btn("➕ ایجاد موضوع", "create")
+            entries = []
+            for t in s.scalars(select(Topic).order_by(Topic.id.desc())):
+                if admin:
+                    entries.append((t.name, "settings", {"tid": t.id}))
+                    continue
+                for room in rooms:
+                    for role in ("staff", "family"):
+                        if not role_allowed(s, owner, u, c, t, room.id, role):
+                            continue
+                        if role == "family" and not any(
+                            x.id in children(s, u, c)
+                            for x in s.scalars(class_students(room.id))
+                        ):
+                            continue
+                        entries.append(
+                            (
+                                ("👨‍🏫 " if role == "staff" else "🏠 ")
+                                + t.name
+                                + " | "
+                                + room.title,
+                                "list",
+                                dict(tid=t.id, r=room.id, role=role),
+                            )
+                        )
+            for title, action, params in page(entries, d):
+                btn(title, action, **params)
+            return show("📸 انتخاب موضوع" if entries else "موضوعی برای شما فعال نیست.")
+        if op == "create":
+            check(admin)
+            return show("نام موضوع جدید را بفرستید.", {"op": "save"})
+        if op == "save":
+            check(admin and 0 < len(text) <= 60)
+            t = Topic(name=text, rooms=[])
+            s.add(t)
+            s.flush()
+            op = "settings"
+            bot.audit(s, u, "photo_create", topic=t.id)
+        else:
+            t = s.get(Topic, d["tid"])
+            check(t)
+        tid = t.id
+        if op in (
+            "settings",
+            "toggle",
+            "rooms",
+            "rename",
+            "renamed",
+            "remove",
+            "removed",
+            "clear",
+            "cleared",
+        ):
+            check(admin)
+            if op == "rename":
+                return show("نام جدید موضوع؟", dict(op="renamed", tid=tid))
+            if op == "renamed":
+                check(0 < len(text) <= 60)
+                t.name = text
+            if op == "toggle":
+                attr = d["attr"]
+                check(attr in ("staff", "family", "receive", "closed"))
+                setattr(t, attr, not getattr(t, attr))
+            if op == "rooms":
+                selected = set(t.rooms)
+                if "pick" in d:
+                    selected.symmetric_difference_update([d["pick"]])
+                if d.get("all"):
+                    selected = {x.id for x in rooms}
+                t.rooms = sorted(selected)
+                btn("✅ همه کلاس‌ها", "rooms", tid=tid, all=True)
+                for room in page(
+                    rooms, dict(op="rooms", tid=tid, page=d.get("page", 0))
+                ):
+                    btn(
+                        ("✅ " if room.id in selected else "▫️ ") + room.title,
+                        "rooms",
+                        tid=tid,
+                        pick=room.id,
+                        page=d.get("page", 0),
+                    )
+                btn("بازگشت به موضوع", "settings", tid=tid)
+                return show(
+                    "انتخاب کلاس‌ها • هر تغییر فوراً ذخیره می‌شود. برداشتن کلاس عکس‌ها را حذف نمی‌کند."
+                )
+            records = list(s.scalars(select(Picture).where(Picture.topic == tid)))
+            if op in ("remove", "clear"):
+                btn(
+                    "🗑 حذف قطعی "
+                    + ("موضوع و عکس‌ها" if op == "remove" else "فقط عکس‌ها"),
+                    op + "d" if op == "remove" else "cleared",
+                    tid=tid,
+                    ids=[p.id for p in records],
+                )
+                return show(
+                    f"حذف غیرقابل بازگشت از آرشیو {t.name}، شامل همه کلاس‌ها: {len(records)} عکس؟"
+                )
+            if op in ("removed", "cleared"):
+                check(sorted(d["ids"]) == sorted(p.id for p in records))
+                for p in records:
+                    s.delete(p)
+                s.flush()
+                bot.audit(s, u, "photo_delete", topic=tid, count=len(records))
+                if op == "removed":
+                    s.delete(t)
+                return show("از آرشیو ربات حذف شد.")
+            for room in page(
+                [x for x in rooms if x.id in t.rooms],
+                dict(op="settings", tid=tid, page=d.get("page", 0)),
+            ):
+                btn("🏫 " + room.title, "list", role="admin", tid=tid, r=room.id)
+            btn("🏫 تعیین کلاس‌ها", "rooms", tid=tid)
+            for attr, label in [
+                ("staff", "دسترسی مربی"),
+                ("family", "نمایش به خانواده"),
+                ("receive", "دریافت از خانواده"),
+                ("closed", "بستن ارسال جدید"),
+            ]:
+                btn(
+                    ("✅ " if getattr(t, attr) else "▫️ ") + label,
+                    "toggle",
+                    attr=attr,
+                    tid=tid,
+                )
+            btn("ویرایش عنوان", "rename", tid=tid)
+            btn("🗑 پاک کردن همه عکس‌ها", "clear", tid=tid)
+            btn("حذف موضوع و عکس‌ها", "remove", tid=tid)
+            return show(
+                f"{t.name} • {len(records)} ارتباط عکس • {sum(p.size for p in records)/MB:.1f} MB منطقی\nمجوزهای کلی امکانات بات هم باید فعال باشند."
+            )
+        r = d["r"]
+        role = d["role"]
+        check((role == "admin") == admin and role_allowed(s, owner, u, c, t, r, role))
+        ctx = dict(tid=tid, r=r, role=role)
+        room = s.get(Classroom, r)
+        roster = list(
+            s.scalars(class_students(r).order_by(Student.full_name, Student.id))
+        )
+        if role == "family":
+            own = children(s, u, c)
+            roster = [x for x in roster if x.id in own]
+        byid = {x.id: x for x in roster}
+        ids = set(byid)
+        pics = [
+            p
+            for p in s.scalars(
+                select(Picture)
+                .where(Picture.topic == tid, Picture.room == r)
+                .order_by(Picture.id.desc())
+            )
+            if visible(p, role, u, ids)
+        ]
+        selected = set(d.get("sel", []))
+        check(selected <= ids)
+        if role == "family" and len(roster) == 1 and op == "list":
+            selected = ids
+            op = "detail"
+        can_send = not t.closed and (
+            role != "family" or (enabled(s, "photos_upload") and t.receive)
+        )
+
+        def back():
+            btn("↩️ " + room.title, "list", **ctx)
+
+        if op in ("list", "select", "search", "query"):
+            picking = op == "select"
+            check(not picking or admin)
+            if op == "search":
+                return show("نام دانش‌آموز؟", dict(op="query", **ctx))
+            if "pick" in d:
+                selected.symmetric_difference_update([d["pick"]])
+                check(selected <= ids)
+            query = text if op == "query" else d.get("q", "")
+            filtered = [x for x in roster if normal(query) in normal(x.full_name)]
+            args = dict(
+                op="select" if picking else "list",
+                **ctx,
+                sel=sorted(selected),
+                q=query,
+                page=d.get("page", 0),
+            )
+            for x in page(filtered, args):
+                n = sum(p.student == x.id for p in pics)
+                title = f"{x.full_name} • {n} عکس" + (
+                    f" #{x.id}" if role != "family" else ""
+                )
+                if picking:
+                    btn(
+                        ("☑️ " if x.id in selected else "⬜ ") + title,
+                        **args,
+                        pick=x.id,
+                    )
+                else:
+                    btn(title, "detail", **ctx, sel=[x.id])
+            if picking:
+                btn("همه کلاس", "select", **ctx, sel=sorted(ids))
+                btn("لغو انتخاب‌ها", "select", **ctx)
+                if selected:
+                    btn(
+                        f"ادامه • {len(selected)} نفر",
+                        "detail",
+                        **ctx,
+                        sel=sorted(selected),
+                    )
+                back()
+            else:
+                if role != "family":
+                    btn("🔍 جستجو", "search", **ctx)
+                if admin and ids:
+                    btn("👥 انتخاب چند نفر", "select", **ctx)
+                    btn("🏫 عملیات کل کلاس", "detail", **ctx, sel=sorted(ids))
+                    if can_send:
+                        btn("📦 ورود ZIP بر اساس نام", "zip", **ctx)
+                    btn("📊 گزارش اکسل", "report", **ctx)
+                if admin:
+                    btn("⚙️ تنظیم موضوع", "settings", tid=tid)
+                if query:
+                    back()
+            return show(
+                f"{t.name} | {room.title}\n{len(roster)} دانش‌آموز • {len(pics)} عکس • {len(selected)} انتخاب"
+            )
+        if op == "report":
+            check(admin)
+            bot.api.call(
+                "sendDocument",
+                {
+                    "chat_id": c,
+                    "_file": attachment(
+                        "photos.xlsx",
+                        report(roster, pics),
+                        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    ),
+                },
+            )
+            back()
+            return show("گزارش ارسال شد.")
+
+        def store(sid, ref, kind, size, caption):
+            check(sid in ids and isinstance(ref, str) and ref)
+            if any(p.student == sid and p.ref == ref for p in pics):
+                return False
+            p = Picture(
+                topic=tid,
+                room=r,
+                student=sid,
+                ref=ref,
+                kind=kind,
+                size=size,
+                caption=caption,
+                actor=u,
+                source=role,
+                public=False,
+                shared=False,
+            )
+            s.add(p)
+            pics.append(p)
+            return True
+
+        if op in ("zip", "import"):
+            check(admin and can_send)
+            back()
+            if op == "zip":
+                return show(
+                    "ZIP حداکثر ۱۲ مگابایت، ۶۰ عکس، مجموع بازشده ۳۲ مگابایت. نمونه: علی رضایی - 01.jpg. موارد مبهم را جداگانه ثبت کنید. فقط به آرشیو افزوده می‌شود.",
+                    dict(op="import", **ctx),
+                )
+            raw = bot.api.download_document(msg.get("document", {}), ".zip", 12 * MB)
+            found, skipped = match_zip(raw, roster)
+            for x, data, ext in found:
+                result = bot.api.call(
+                    "sendDocument",
+                    {
+                        "chat_id": c,
+                        "_file": attachment(
+                            f"{clean(x.full_name)}-{x.id}.{ext}",
+                            data,
+                            "image/" + ("jpeg" if ext == "jpg" else ext),
+                        ),
+                    },
+                )
+                store(x.id, result["document"]["file_id"], "document", len(data), "")
+            bot.audit(s, u, "photo_zip", topic=tid, count=len(found))
+            return show(
+                f"ثبت خصوصی: {len(found)} • رد شده: {len(skipped)}\n"
+                + "، ".join(skipped)[:1500]
+                + "\nبرای انتشار، عملیات کل کلاس یا انتخاب افراد را باز کنید."
+            )
+        check(selected)
+        group = dict(**ctx, sel=sorted(selected))
+        single = len(selected) == 1
+        title = (
+            byid[next(iter(selected))].full_name
+            if single
+            else f"{len(selected)} دانش‌آموز"
+        )
+        subset = [p for p in pics if p.student in selected]
+        if "pid" in d:
+            subset = [p for p in subset if p.id == d["pid"]]
+            check(subset)
+        if op == "detail":
+            if can_send and (single or (admin and enabled(s, "photos_group"))):
+                btn(
+                    "📤 ثبت عکس" + (" برای مدیریت" if not admin else " در آرشیو"),
+                    "upload",
+                    **group,
+                )
+            for p in page(subset, d):
+                status = "✅" if p.public else "🔒"
+                src = {"admin": "مدیریت", "staff": "مربی", "family": "خانواده"}[
+                    p.source
+                ]
+                btn(
+                    f"🖼 {status} {byid[p.student].full_name} • {src} #{p.id}",
+                    "view",
+                    **ctx,
+                    sel=[p.student],
+                    pid=p.id,
+                )
+            if single and role != "family":
+                index = list(byid).index(next(iter(selected))) + 1
+                if index < len(roster):
+                    btn("دانش‌آموز بعدی", "detail", **ctx, sel=[roster[index].id])
+        if op in ("upload", "store"):
+            check(can_send and (single or (admin and enabled(s, "photos_group"))))
+            btn("بازگشت به انتخاب", "detail", **group)
+            back()
+            if op == "upload":
+                return show(
+                    f"{title} • {t.name}\nعکس با کپشن اختیاری بفرستید. حداکثر ۵ مگابایت JPEG، PNG یا WEBP. انتشار فقط توسط مدیریت.",
+                    dict(op="store", **group),
+                )
+            kind = "photo" if msg.get("photo") else "document"
+            item = msg["photo"][-1] if kind == "photo" else msg.get("document", {})
+            ref = item.get("file_id")
+            check(isinstance(ref, str) and ref)
+            data = bot.api._download_file(ref, LIMIT)
+            inspect_image(data)
+            count = sum(
+                store(sid, ref, kind, len(data), (msg.get("caption") or "")[:750])
+                for sid in selected
+            )
+            if count and not admin:
+                setting = s.get(Setting, "admin_chat_id")
+                notify(int(setting.value) if setting else owner)
+            bot.audit(s, u, "photo_upload", topic=tid, count=count)
+            btn("➕ عکس دیگر", "upload", **group)
+            return show(
+                f"ثبت خصوصی برای {title}: {count} • تکراری: {len(selected)-count}"
+            )
+        if op in ("view", "download"):
+            p = subset[0]
+            x = byid[p.student]
+            if op == "view":
+                bot.queue(
+                    s,
+                    "sendPhoto" if p.kind == "photo" else "sendDocument",
+                    {
+                        "chat_id": c,
+                        p.kind: p.ref,
+                        "caption": f"{x.full_name[:90]} | {t.name}\n{p.caption}",
+                        "_photo_guard": [u, role, p.id, p.ref],
+                    },
+                )
+                btn("📥 دانلود با نام", "download", **group, pid=p.id)
+            else:
+                data = bot.api._download_file(p.ref, LIMIT)
+                ext = inspect_image(data)
+                bot.api.call(
+                    "sendDocument",
+                    {
+                        "chat_id": c,
+                        "_file": attachment(
+                            f"{clean(x.full_name)}-{x.id}-{p.id}.{ext}",
+                            data,
+                            "image/" + ("jpeg" if ext == "jpg" else ext),
+                        ),
+                    },
+                )
+            btn("بازگشت به عکس‌ها", "detail", **group)
+        if admin and subset:
+            if op == "export":
+                export_zip(bot.api, c, [byid[i] for i in selected], subset)
+                back()
+                return show("ارسال ZIP تمام شد.")
+            labels = {
+                "publish": "📤 انتشار عکس‌های جدید برای خانواده",
+                "hide": "لغو انتشار خانواده",
+                "share": "نمایش به مربیان مجاز کلاس",
+                "unshare": "لغو نمایش به مربیان",
+                "delete": "🗑 حذف از آرشیو",
+            }
+            targets = {
+                "publish": [p for p in subset if not p.public],
+                "hide": [p for p in subset if p.public],
+                "share": [p for p in subset if not p.shared],
+                "unshare": [p for p in subset if p.shared],
+                "delete": subset,
+            }
+            if not (t.family and enabled(s, "photos_family")):
+                labels.pop("publish")
+            if not (t.staff and enabled(s, "photos_staff")):
+                labels.pop("share")
+            if op in ("preview", "execute"):
+                action = d["action"]
+                check(action in labels)
+                batch = targets[action]
+                check(batch)
+                if action == "publish":
+                    check(t.family and enabled(s, "photos_family"))
+                    if not enabled(s, "photos_group"):
+                        for p in batch:
+                            if s.scalar(
+                                select(Picture.id).where(
+                                    Picture.ref == p.ref, Picture.student != p.student
+                                )
+                            ):
+                                back()
+                                return show(
+                                    "برای انتشار عکس مشترک ابتدا مجوز عکس مشترک را در امکانات بات فعال کنید."
+                                )
+                if action == "share":
+                    check(t.staff and enabled(s, "photos_staff"))
+                snapshot = [[p.id, p.student, p.ref] for p in batch]
+                if op == "preview":
+                    btn(
+                        "انجام: " + labels[action],
+                        "execute",
+                        **group,
+                        action=action,
+                        snapshot=snapshot,
+                        **({"pid": d["pid"]} if "pid" in d else {}),
+                    )
+                    back()
+                    return show(
+                        f"{labels[action]}\n{t.name} | {room.title} | {title}\n{len(batch)} عکس برای {len(set(p.student for p in batch))} نفر\n"
+                        + "، ".join(
+                            dict.fromkeys(byid[p.student].full_name for p in batch)
+                        )[:1000]
+                    )
+                check(snapshot == d["snapshot"])
+                chats = set()
+                for p in batch:
+                    if action == "delete":
+                        s.delete(p)
+                    elif action in ("publish", "hide"):
+                        p.public = action == "publish"
+                        if p.public:
+                            chats.add(byid[p.student].chat_id)
+                            chats.update(
+                                chat for _, chat in family_recipients(s, r, p.student)
+                            )
+                    else:
+                        p.shared = action == "share"
+                for chat in chats:
+                    notify(chat)
+                bot.audit(s, u, "photo_" + action, topic=tid, room=r, count=len(batch))
+                back()
+                return show(
+                    f"انجام شد: {len(batch)} عکس • اعلان در صف: {len(chats-{None})}"
+                )
+            if op == "detail":
+                btn("📦 دانلود ZIP", "export", **group)
+            for action, label in labels.items():
+                if targets[action]:
+                    btn(
+                        label,
+                        "preview",
+                        **group,
+                        action=action,
+                        **({"pid": d["pid"]} if "pid" in d else {}),
+                    )
+        back()
+        return show(
+            f"{t.name} | {title}\n{len(subset)} عکس • ✅ منتشر شده برای خانواده | 🔒 خصوصی"
+        )
+    except Invalid:
+        bot.set_state(state)
+        bot.say(
+            s,
+            c,
+            "این انتخاب دیگر معتبر نیست یا دسترسی فعال نیست. دوباره /photos را بزنید.",
+        )

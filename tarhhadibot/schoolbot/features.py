@@ -18,6 +18,11 @@ PLAN_BUTTON = "📊 گانت‌چارت کلاس"
 
 
 FEATURES = {
+    'photos': '📸 عکس من (اصلی)',
+    'photos_staff': 'عکس | مربیان مجاز',
+    'photos_family': 'عکس | نمایش به خانواده',
+    'photos_upload': 'عکس | ارسال خانواده به مدیریت',
+    'photos_group': 'عکس مشترک برای چند نفر',
     "finance": "💰 مدیریت مالی",
     "online_pay": "💳 پرداخت آنلاین هزینه‌ها",
     "students": "مدیریت و بارگذاری دانش‌آموز",
@@ -76,6 +81,8 @@ TEXT_FEATURES = {
 
 def enabled(session, feature):
     setting = session.get(Setting, "feature:" + feature)
+    if setting is None and feature.startswith('photos'):
+        return False
     return setting is None or setting.value != "0"
 
 

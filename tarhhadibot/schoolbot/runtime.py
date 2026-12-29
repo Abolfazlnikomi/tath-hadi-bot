@@ -12,6 +12,7 @@ from .backups import BACKUP_METHOD, BackupError, backup_document, schedule_backu
 from .bot import Bot
 from .payments import valid_bill_notice, cipher
 from .coins import coin_delivery_payload, deliver_coin_gif
+from .photos import valid_media
 from .config import Config
 from .consultation_models import migrate_consultation_bookings
 from .consultations import valid_consultation_delivery, valid_consultation_notice
@@ -212,7 +213,8 @@ class Runner:
                 ) if enabled(session, "discounts") else []
             parent_stage = parent_delivery_stage(session, message, utcnow()) if key.startswith("pm:") else None
             coin_notice = coin_delivery_payload(session, message) if key.startswith("coins:") else None
-            if ((discount_records is not None and not discount_records)
+            if (("_photo_guard" in message.payload and not valid_media(session, self.config.admin_id, message.payload))
+                    or (discount_records is not None and not discount_records)
                     or (key.startswith("pm:") and parent_stage is None)
                     or (key.startswith("discount_export:") and not (
                         is_admin(session, int(key.split(":")[1]), self.config.admin_id)
@@ -242,6 +244,9 @@ class Runner:
                     self.api.call("sendDocument", backup_document(session, self.config, message.payload["chat_id"]))
                 else:
                     payload = coin_notice if coin_notice is not None else message.payload
+                    if "_photo_guard" in payload:
+                        payload = dict(payload)
+                        payload.pop("_photo_guard")
                     if discount_records:
                         payload = dict(payload)
                         payload.pop("_discount_records")

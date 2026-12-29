@@ -98,7 +98,7 @@ def archive_rows(config, encrypted):
         archive = json.loads(content)
         records = archive["tables"]
         known = {table.name: table for table in tables()}
-        for name in ("fees", "bills", "roll_delegates"):
+        for name in ("fees", "bills", "roll_delegates", "photo_topics", "school_photos"):
             records.setdefault(name, [])
         if archive["version"] != 1 or set(records) != set(known):
             raise ValueError

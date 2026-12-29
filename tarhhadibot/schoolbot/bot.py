@@ -96,6 +96,9 @@ def reply(admin=False):
             "resize_keyboard": True}
 
 
+from .photos import PHOTO, photo_menu, photo_route
+
+
 class Bot(OperationsMixin, MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, ParentMeetingsMixin, SmartRemindersMixin,
           ConsultationsMixin, PlanningMixin, SurveyMixin, BackupMixin, StudentProfilesMixin):
     def __init__(self, config, api):
@@ -135,6 +138,8 @@ class Bot(OperationsMixin, MeetingsMixin, CoinsMixin, EducationMixin, MentorRegi
 
     def menu(self, session, admin=False, user_id=None):
         markup = reply(admin)
+        if photo_menu(session, user_id, admin):
+            markup['keyboard'].append([{'text': PHOTO}])
 
         if not admin and user_id is not None and mentor_active(session, user_id):
             markup["keyboard"].extend(self.mentor_menu(session, user_id)["keyboard"][:1])
@@ -159,6 +164,8 @@ class Bot(OperationsMixin, MeetingsMixin, CoinsMixin, EducationMixin, MentorRegi
     def mentor_menu(self, session, user_id=None):
         restricted = attendance_only(session, user_id)
         row = [{"text": ATTENDANCE_STAFF_BUTTON if restricted else MENTOR_PANEL}]
+        if not restricted and photo_menu(session, user_id, False):
+            row.append({'text': PHOTO})
         if not restricted and enabled(session, "meetings"):
             row.append({"text": MENTOR_MEETING_BUTTON})
         return {"keyboard": [row, [{"text": REFRESH_BUTTON}, {"text": "لغو"}]], "resize_keyboard": True}
@@ -313,6 +320,8 @@ class Bot(OperationsMixin, MeetingsMixin, CoinsMixin, EducationMixin, MentorRegi
                 return
             if admin and self.backup_gate(session, chat_id, user_id, state, callback=data):
                 return
+            if data.startswith('px:'):
+                return photo_route(self, session, chat_id, user_id, state, admin, data[3:])
             if data.startswith("bk:"):
                 self.say(session, chat_id, "پشتیبان‌گیری فقط برای ادمین مجاز است.")
                 return
@@ -383,7 +392,7 @@ class Bot(OperationsMixin, MeetingsMixin, CoinsMixin, EducationMixin, MentorRegi
             self.callback(session, chat_id, user_id, state, data)
             return
         raw_text = message.get("text")
-        if not admin and not isinstance(raw_text, str):
+        if not admin and not isinstance(raw_text, str) and state.data.get('mode') != 'px':
             return
         text = raw_text.strip() if isinstance(raw_text, str) else ""
         text = STUDENT_ALIASES.get(text, text)
@@ -393,6 +402,12 @@ class Bot(OperationsMixin, MeetingsMixin, CoinsMixin, EducationMixin, MentorRegi
             return
         if admin and self.backup_gate(session, chat_id, user_id, state, text=text, document=message.get("document")):
             return
+        if text in (PHOTO, '/photos'):
+            return photo_route(self, session, chat_id, user_id, state, admin, 'home')
+        if state.data.get('mode') == 'px':
+            if not (is_refresh(text) or text.startswith('/') or text in TEXT_FEATURES or text in ('لغو','منوی اصلی')):
+                return photo_route(self, session, chat_id, user_id, state, admin, '', message)
+            self.set_state(state)
         if is_refresh(text):
             self.refresh_menu(session, chat_id, user_id, state, admin, attendance_staff)
             return
