@@ -9,6 +9,7 @@ from sqlalchemy import select
 from .api import BaleError
 from .education_access import bound_student
 from .models import Bill, Fee, Setting, Student, utcnow
+from .features import enabled
 from .preferences import save_setting
 from .gateways import endpoints, start_payment, resume_payment
 
@@ -18,6 +19,8 @@ TOKEN = "wallet:provider"
 
 def valid_bill_notice(session, key, chat):
     _, fee_id, student_id, user_id = key.split(":")
+    if not enabled(session, 'online_pay'):
+        return False
     return session.scalar(select(Bill.id).join(Student).join(Fee, Bill.fee_id == Fee.id).where(
         Bill.student_id == int(student_id), Bill.fee_id == int(fee_id), Bill.paid_at.is_(None),
         Student.active.is_(True), Student.bale_user_id == int(user_id), Student.chat_id == chat,
@@ -118,6 +121,8 @@ class PaymentsMixin:
             return self.say(session, chat, f"✅ {fee.title} | {fee.amount:,} تومان\nپیگیری: {bill.tracking}")
         if bill.checkout:
             if bill.checkout.startswith("ext:"):
+                if not enabled(session, 'online_pay'):
+                    return self.say(session, chat, 'پرداخت آنلاین غیرفعال است؛ تأیید تراکنش قبلی همچنان انجام می‌شود.')
                 return resume_payment(self, session, chat, user, bill, fee)
             result = self.api.call("inquireTransaction", {"transaction_id": bill.checkout})
             if (not isinstance(result, dict) or result.get("id") != bill.checkout
@@ -125,6 +130,8 @@ class PaymentsMixin:
                 return self.say(session, chat, "در انتظار تأیید نهایی بله؛ دوباره پرداخت نکنید.\nشناسه: " + bill.checkout)
             bill.checkout = bill.payer = None
             bill.payload = secrets.token_hex(24)
+        if not enabled(session, 'online_pay'):
+            return self.say(session, chat, 'پرداخت آنلاین غیرفعال است.')
         choices = available(session, self.config)
         if not fee.active or not choices or (gateway and gateway not in choices):
             return self.say(session, chat, "پرداخت فعلاً بسته است. با مدیریت تماس بگیرید.")
@@ -159,7 +166,8 @@ class PaymentsMixin:
             student = session.get(Student, bill.student_id)
             fee = session.get(Fee, bill.fee_id)
             ok = (type(user) is int and student.active and student.bale_user_id == user
-                  and student.chat_id is not None and fee.active and matches(query, fee)
+                  and (enabled(session, 'online_pay') or bill.checkout == tx)
+                  and student.chat_id is not None and (fee.active or bill.checkout == tx) and matches(query, fee)
                   and bool(provider(session, self.config))
                   and not session.scalar(select(Bill.id).where(Bill.checkout == tx, Bill.id != bill.id)))
         answer = {"pre_checkout_query_id": tx, "ok": ok}

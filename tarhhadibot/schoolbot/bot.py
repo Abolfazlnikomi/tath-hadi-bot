@@ -72,12 +72,12 @@ STUDENT_MENU = [
     [CONTACT_BUTTON, REFRESH_BUTTON],
 ]
 ADMIN_MENU = [
-    [FINANCE],
     [ROLLS],
     ["🏫 کلاس‌ها", "➕ ایجاد کلاس"],
     [MENTOR_PANEL, "👤 مدیریت دانش‌آموز"],
     ["📅 جلسات", CONSULTATION_BUTTON],
     ["📢 پیام همگانی", "📋 گزارش درخواست‌های عدم حضور"],
+    [FINANCE],
     [REMINDER_BUTTON, "📊 وضعیت ارسال‌ها"],
     [DISCOUNTS_ADMIN_BUTTON, COINS_ADMIN_BUTTON],
     [PLAN_BUTTON, SURVEY_ADMIN_BUTTON],
@@ -135,9 +135,7 @@ class Bot(OperationsMixin, MeetingsMixin, CoinsMixin, EducationMixin, MentorRegi
 
     def menu(self, session, admin=False, user_id=None):
         markup = reply(admin)
-        if not admin and user_id is not None and session.scalar(select(Bill.id).join(Student).where(
-                Student.bale_user_id == user_id, Student.active.is_(True)).limit(1)):
-            markup["keyboard"].append([{"text": PAYMENTS}])
+
         if not admin and user_id is not None and mentor_active(session, user_id):
             markup["keyboard"].extend(self.mentor_menu(session, user_id)["keyboard"][:1])
         elif not admin and delegated_classes(session, user_id):
@@ -148,6 +146,8 @@ class Bot(OperationsMixin, MeetingsMixin, CoinsMixin, EducationMixin, MentorRegi
             for row in markup["keyboard"]
         ]
         markup["keyboard"] = [row for row in markup["keyboard"] if row]
+        if enabled(session, 'online_pay'):
+            markup['keyboard'].insert(len(markup['keyboard']) // 2, [{'text': PAYMENTS}])
         for row in markup["keyboard"]:
             for button in row:
                 if button["text"] == "🎁 تخفیف‌های من":
@@ -517,6 +517,13 @@ class Bot(OperationsMixin, MeetingsMixin, CoinsMixin, EducationMixin, MentorRegi
                     self.education_guardian_command(session, chat_id, user_id, True)
                 else:
                     self.say(session, chat_id, STUDENT_ID_PROMPT, {"remove_keyboard": True})
+            return
+        if text == '💳 پرداخت‌های من':
+            text = PAYMENTS
+        if admin and text == PAYMENTS and not bound_student(session, user_id, chat_id):
+            self.set_state(state)
+            if self.allow(session, chat_id, ['finance']):
+                self.operations_callback(session, chat_id, user_id, state, admin, 'ops:list:0')
             return
         if text == PAYMENTS or (admin and text in (FINANCE, ROLLS)):
             self.set_state(state)
@@ -914,6 +921,8 @@ class Bot(OperationsMixin, MeetingsMixin, CoinsMixin, EducationMixin, MentorRegi
         identifier = classroom.id
         title = records_title(session)
         rows = [
+            [("💰 تعریف هزینه برای دانش‌آموزان", f"ops:room:{identifier}")] if enabled(session, 'finance') else [],
+            [("📊 گزارش مالی کلاس", f"ops:roomreport:{identifier}")] if enabled(session, 'finance') else [],
             [("ویرایش نام کلاس", f"rename:{identifier}")],
             [("👨‍🏫 ویرایش استاد", f"edit_instructor:{identifier}"), ("⏰ ویرایش زمان", f"edit_schedule:{identifier}")],
             [("📍 ویرایش مکان/آدرس", f"edit_location:{identifier}")],

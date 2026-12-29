@@ -127,6 +127,17 @@ class EducationRecordsMixin:
         text = f"{heading}\n{jalali_day(start)} تا {jalali_day(end - timedelta(days=1))}\n\n"
         text += "\n".join(f"🔴 {student.full_name} | {title} | {attendance.jalali_date}"
                           for attendance, student, title, _ in items[:8]) or "در این بازه غیبتی ثبت نشده است."
+        if len(items) <= 8:
+            unseen = select(Classroom.title).where(~select(Attendance.id).where(
+                Attendance.classroom_id == Classroom.id, Attendance.session_date >= start,
+                Attendance.session_date < end).exists()).order_by(Classroom.title)
+            if classroom_id is not None:
+                unseen = unseen.where(Classroom.id == classroom_id)
+            missing = list(session.scalars(unseen))
+            if missing:
+                text += f'\n\n━━━━━━━━━━━━\n⚠️ کلاس‌های بدون ثبت حضور و غیاب ({len(missing)})\n'
+                text += 'وضعیت این کلاس‌ها نامشخص است و در فهرست غایبان حساب نشده‌اند.\n'
+                text += '\n'.join('🟠 ' + name for name in missing)
         prefix = f"ed:weekabsent:{classroom_id}" if classroom_id else "ed:weekall"
         rows, navigation = [], []
         if page:

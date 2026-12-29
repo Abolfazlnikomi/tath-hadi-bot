@@ -18,6 +18,8 @@ PLAN_BUTTON = "📊 گانت‌چارت کلاس"
 
 
 FEATURES = {
+    "finance": "💰 مدیریت مالی",
+    "online_pay": "💳 پرداخت آنلاین هزینه‌ها",
     "students": "مدیریت و بارگذاری دانش‌آموز",
     "my_classes": "کلاس‌های من",
     "student_homework": "تکالیف من",
@@ -42,6 +44,9 @@ FEATURES = {
 }
 
 TEXT_FEATURES = {
+    "💳 مدیریت مالی": "finance",
+    "💳 پرداخت هزینه‌ها": "online_pay",
+    "💳 پرداخت‌های من": "online_pay",
     "📅 جلسات": "meetings",
     MY_MEETINGS_BUTTON: "my_meetings",
     "📋 حضور و غیاب من": "attendance",

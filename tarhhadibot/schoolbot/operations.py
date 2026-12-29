@@ -7,6 +7,7 @@ from datetime import timedelta, timezone
 from sqlalchemy import delete, select
 
 from . import excel
+from .fee_tools import FeeTools, parse_roster
 from .api import BaleError
 from .education import education_date, jalali_day
 from .models import Attendance, Bill, Classroom, Enrollment, Fee, Outbox, RollDelegate, Student
@@ -15,7 +16,7 @@ from .service import TEHRAN, attendance_label
 
 
 FINANCE = "💳 مدیریت مالی"
-PAYMENTS = "💳 پرداخت‌های من"
+PAYMENTS = "💳 پرداخت هزینه‌ها"
 ROLLS = "📋 حضور و غیاب همه کلاس‌ها"
 
 
@@ -52,7 +53,7 @@ def fee_batch(session, records, limit):
     return batch, students
 
 
-class OperationsMixin(PaymentsMixin):
+class OperationsMixin(FeeTools, PaymentsMixin):
     def operations_menu(self, session, chat, user, state, text):
         if text == PAYMENTS:
             return self.my_bills(session, chat, user)
@@ -136,11 +137,17 @@ class OperationsMixin(PaymentsMixin):
             self.set_state(state)
             return self.say(session, chat, student.full_name + " | " + (self.scope_label(session, ids) or "دسترسی لغو شد")
                             + "\nپس از ورود، «به‌روزرسانی بات» را بزند.")
+        if purpose == 'sheet':
+            return self.formats(session, chat, state, rooms=ids)
         self.preview_fee(session, chat, state, ids)
 
     def operations_message(self, session, chat, user, state, text, message):
         d = state.data
         mode = d["mode"]
+        if mode not in ('ops_dates','ops_delegate') and d.get('purpose') not in ('broadcast','delegate') and not self.allow(session, chat, ['finance']):
+            return
+        if mode == 'ops_modify':
+            return self.change_preview(session, chat, state, text)
         if mode == "ops_token":
             return self.wallet_setup(session, chat, user, state, text, message)
         if mode == "ops_fees":
@@ -171,12 +178,15 @@ class OperationsMixin(PaymentsMixin):
         if mode == "ops_title":
             if not 1 <= len(text) <= 32 or any(ord(c) < 32 for c in text):
                 return self.say(session, chat, "عنوان باید یک خط و حداکثر ۳۲ نویسه باشد.")
-            self.set_state(state, mode="ops_amount", title=text)
+            self.set_state(state, mode="ops_amount", title=text, room=d.get('room'), selected=d.get('selected'))
             return self.say(session, chat, "مبلغ هر نفر را به تومان، فقط با عدد بفرستید.")
         if mode == "ops_amount":
             amount = excel.normalize(text)
             if not re.fullmatch(r"[1-9][0-9]{0,9}", amount):
                 return self.say(session, chat, "مبلغ مثبت و بدون جداکننده وارد کنید (تومان).")
+            if d.get('room'):
+                self.set_state(state, **dict(d, amount=int(amount)))
+                return self.preview_fee(session, chat, state, [d['room']])
             self.set_state(state, mode="ops_pick", purpose="fee", key=secrets.token_hex(6),
                            amount=int(amount), title=d["title"], selected=[])
             return self.choose_classes(session, chat, state)
@@ -193,7 +203,12 @@ class OperationsMixin(PaymentsMixin):
             return self.pay(session, chat, user, int(args[0]), args[1])
         if not admin:
             return self.say(session, chat, "فقط مدیر مجاز است.")
-        if action == "fees":
+        other_pick = action == 'pick' and state.data.get('purpose') in ('broadcast','delegate')
+        if not other_pick and action not in ('week','dates','delegate') and not self.allow(session, chat, ['finance']):
+            return
+        if action in ('fees','guide','sheet','sheetall','sheetrooms','xlsxpeople','format','uploadfees','room','roomxls','roomall','roompick','roomreport','person','edit','members','remove','apply'):
+            return self.fee_tool(session, chat, user, state, action, args, number)
+        if action == 'blank':
             if not self.allow(session, chat, ["excel"]):
                 return
             if not available(session, self.config):
@@ -252,12 +267,16 @@ class OperationsMixin(PaymentsMixin):
             query = query.where(Student.id == student.id)
         elif ids:
             query = query.join(Enrollment).where(Enrollment.classroom_id.in_(ids))
+        if d.get('room') and d.get('selected'):
+            query = query.where(Student.id.in_(d['selected']))
         targets = list(session.scalars(query.distinct()))
         if not targets:
             return self.say(session, chat, "دانش‌آموز فعالی پیدا نشد.")
         scope = student.full_name if student else self.scope_label(session, ids)
         key = secrets.token_hex(6)
-        self.set_state(state, mode="ops_confirm", key=key, targets=targets, scope=scope, title=d["title"], amount=d["amount"])
+        if d.get('room') and d.get('selected'):
+            scope += ' | منتخب'
+        self.set_state(state, mode="ops_confirm", key=key, targets=targets, scope=scope, title=d["title"], amount=d["amount"], rooms=ids)
         self.education_say(session, chat, f"{d['title']} | {scope}\n{len(targets)} نفر، هر نفر {d['amount']:,} تومان"
                            f"\nجمع: {len(targets)*d['amount']:,} تومان", [[("ثبت و اطلاع‌رسانی", "ops:issue:" + key)], [("لغو", "cancel")]])
 
@@ -267,7 +286,7 @@ class OperationsMixin(PaymentsMixin):
         if not isinstance(document, dict) or not document:
             return self.say(session, chat, "فایل اکسل تکمیل‌شدهٔ هزینه‌ها را بفرستید.")
         try:
-            records = excel.parse(self.api.download(document), "fees", None, self.config.max_excel_rows)["rows"]
+            records = parse_roster(session, self.api.download(document), self.config.max_excel_rows)
             batch, _ = fee_batch(session, records, self.config.max_excel_rows)
         except BaleError as error:
             if error.code not in (400, 403, 404):
@@ -307,7 +326,10 @@ class OperationsMixin(PaymentsMixin):
 
     def issue_fee(self, session, chat, user, state):
         d = state.data
-        students = session.scalars(select(Student).where(Student.id.in_(d["targets"]), Student.active.is_(True))).all()
+        q = select(Student).where(Student.id.in_(d['targets']), Student.active.is_(True))
+        if d.get('rooms'):
+            q = q.where(Student.id.in_(select(Enrollment.student_id).where(Enrollment.classroom_id.in_(d['rooms']))))
+        students = session.scalars(q).all()
         self.set_state(state)
         if len(students) != len(d["targets"]) or not available(session, self.config):
             return self.say(session, chat, "اطلاعات تغییر کرده است؛ دوباره شروع کنید.")
@@ -337,6 +359,8 @@ class OperationsMixin(PaymentsMixin):
                  f" | جمع: {paid*fee.amount:,} تومان\nپرداخت‌نشده: {len(items)-paid-pending} | در انتظار تأیید: {pending}")
         if not export:
             return self.education_say(session, chat, title, [
+                [('✏️ ویرایش هزینه', f'ops:edit:{fee.id}'), ('👥 تغییر افراد', f'ops:members:{fee.id}')],
+                [('🗑 حذف یا بایگانی', f'ops:remove:{fee.id}')],
                 [("اکسل پرداخت‌ها و بدهی‌ها", f"ops:export:{fee.id}")],
                 [("بستن پرداخت", f"ops:close:{fee.id}") if fee.active else ("بازکردن پرداخت", f"ops:open:{fee.id}")]])
         if not self.allow(session, chat, ["excel"]):
