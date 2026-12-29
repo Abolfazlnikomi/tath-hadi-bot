@@ -7,6 +7,7 @@ from datetime import timedelta, timezone
 from sqlalchemy import delete, select
 
 from . import excel
+from .finance_views import FinanceViews, topic, duplicate_warning, removed
 from .fee_tools import FeeTools, parse_roster
 from .api import BaleError
 from .education import education_date, jalali_day
@@ -53,7 +54,7 @@ def fee_batch(session, records, limit):
     return batch, students
 
 
-class OperationsMixin(FeeTools, PaymentsMixin):
+class OperationsMixin(FinanceViews, FeeTools, PaymentsMixin):
     def operations_menu(self, session, chat, user, state, text):
         if text == PAYMENTS:
             return self.my_bills(session, chat, user)
@@ -66,7 +67,8 @@ class OperationsMixin(FeeTools, PaymentsMixin):
         ready = available(session, self.config)
         rows = [[("➕ تعریف هزینه", "ops:new")],
                 [("📥 تعریف هزینه با اکسل", "ops:fees")],
-                [("📊 گزارش هزینه‌ها", "ops:list:0")]]
+                [("📊 گزارش هزینه‌ها", "ops:list:0")],
+                [('🗄 گزارش هزینه‌های حذف‌شده','ops:archive:0')]]
         if user == self.config.admin_id:
             rows.append([("تنظیم توکن پرداخت بله", "ops:token")])
             rows.append([("توکن پی‌پینگ", "ops:payping")])
@@ -93,8 +95,6 @@ class OperationsMixin(FeeTools, PaymentsMixin):
         rows.append([("تأیید انتخاب", prefix + "0:done")])
         if d["purpose"] != "delegate":
             rows.append([("همه", prefix + "0:all")])
-        if d["purpose"] == "fee":
-            rows.append([("یک دانش‌آموز با کد ملی", prefix + "0:one")])
         label = "یک یا چند کلاس را انتخاب و تأیید کنید."
         if d["purpose"] == "delegate":
             label = d["name"] + " | کلاس‌های مجاز را انتخاب کنید. برای لغو دسترسی، همه را بردارید و تأیید کنید."
@@ -114,9 +114,6 @@ class OperationsMixin(FeeTools, PaymentsMixin):
                 return
             self.set_state(state, **{**d, "mode": "ops_pick", "selected": sorted(set(d["selected"]) ^ {int(action)})})
             return self.choose_classes(session, chat, state, page)
-        if action == "one" and purpose == "fee":
-            self.set_state(state, mode="ops_one", title=d["title"], amount=d["amount"])
-            return self.say(session, chat, "کد ملی دانش‌آموز را بفرستید.")
         if action not in ("all", "done") or (action == "all" and purpose == "delegate"):
             return
         ids = None if action == "all" else d["selected"]
@@ -146,6 +143,11 @@ class OperationsMixin(FeeTools, PaymentsMixin):
         mode = d["mode"]
         if mode not in ('ops_dates','ops_delegate') and d.get('purpose') not in ('broadcast','delegate') and not self.allow(session, chat, ['finance']):
             return
+        if mode == 'ops_search':
+            if not topic(text):
+                return self.say(session,chat,'بخشی از عنوان را بفرستید.')
+            self.set_state(state,mode='ops_results',search=topic(text)[:32])
+            return self.topics(session,chat,'list',search=state.data['search'])
         if mode == 'ops_modify':
             return self.change_preview(session, chat, state, text)
         if mode == "ops_token":
@@ -161,16 +163,14 @@ class OperationsMixin(FeeTools, PaymentsMixin):
                 return self.say(session, chat, "یک یا دو تاریخ شمسی به ترتیب وارد کنید؛ نمونه: ۱۴۰۵/۰۹/۰۱ ۱۴۰۵/۰۹/۰۷")
             self.set_state(state)
             return self.roll_report(session, chat, user, days[0], days[-1])
-        if mode in ("ops_one", "ops_delegate"):
+        if mode == 'ops_delegate':
             try:
                 code = excel.national_id(text)
             except ValueError as error:
                 return self.say(session, chat, str(error))
             student = session.scalar(select(Student).where(Student.national_id == code))
-            if not student or (mode == "ops_one" and not student.active):
+            if not student:
                 return self.say(session, chat, "دانش‌آموز موردنظر پیدا نشد.")
-            if mode == "ops_one":
-                return self.preview_fee(session, chat, state, None, student)
             ids = list(session.scalars(select(RollDelegate.classroom_id).where(RollDelegate.student_id == student.id)))
             self.set_state(state, mode="ops_pick", key=secrets.token_hex(6), purpose="delegate",
                            student_id=student.id, name=student.full_name, selected=ids)
@@ -178,12 +178,15 @@ class OperationsMixin(FeeTools, PaymentsMixin):
         if mode == "ops_title":
             if not 1 <= len(text) <= 32 or any(ord(c) < 32 for c in text):
                 return self.say(session, chat, "عنوان باید یک خط و حداکثر ۳۲ نویسه باشد.")
-            self.set_state(state, mode="ops_amount", title=text, room=d.get('room'), selected=d.get('selected'))
+            self.set_state(state, mode="ops_amount", everyone=d.get('everyone'), title=text, room=d.get('room'), selected=d.get('selected'))
             return self.say(session, chat, "مبلغ هر نفر را به تومان، فقط با عدد بفرستید.")
         if mode == "ops_amount":
             amount = excel.normalize(text)
             if not re.fullmatch(r"[1-9][0-9]{0,9}", amount):
                 return self.say(session, chat, "مبلغ مثبت و بدون جداکننده وارد کنید (تومان).")
+            if d.get('everyone'):
+                self.set_state(state, **dict(d, amount=int(amount)))
+                return self.preview_fee(session,chat,state,None)
             if d.get('room'):
                 self.set_state(state, **dict(d, amount=int(amount)))
                 return self.preview_fee(session, chat, state, [d['room']])
@@ -195,8 +198,11 @@ class OperationsMixin(FeeTools, PaymentsMixin):
     def operations_callback(self, session, chat, user, state, admin, data):
         _, action, *args = data.split(":")
         number = int(args[0]) if len(args) == 1 and re.fullmatch("[0-9]{1,9}", args[0]) else None
-        if action == "mine" and number is not None:
-            return self.my_bills(session, chat, user, number)
+        numeric = len(args) in (1,2) and all(re.fullmatch('[0-9]{1,9}',a) for a in args)
+        if action in ('mine','receipts') and numeric:
+            return self.my_bills(session,chat,user,int(args[0]),action,int(args[1]) if len(args)==2 else 0)
+        if action=='detail' and number:
+            return self.my_bills(session,chat,user,detail=number)
         if action == "pay" and number is not None:
             return self.pay(session, chat, user, number)
         if action == "via" and len(args) == 2 and re.fullmatch("[0-9]{1,9}", args[0]):
@@ -231,25 +237,44 @@ class OperationsMixin(FeeTools, PaymentsMixin):
             today = excel.today()[0]
             start = today - timedelta(days=(today.weekday()+2) % 7 + number * 7)
             return self.roll_report(session, chat, user, start, start + timedelta(days=6))
-        if action == "list" and number is not None:
-            return self.education_page(session, chat, select(Fee).order_by(Fee.id.desc()), number, "ops:list",
-                                       "هزینه‌ها | برای دریافت گزارش انتخاب کنید.",
-                                       lambda f: (f"#{f.id} {f.title} | {f.amount:,} تومان", f"ops:report:{f.id}"))
+        if action=='finance':
+            self.set_state(state)
+            return self.operations_menu(session,chat,user,state,FINANCE)
+        if action=='search':
+            self.set_state(state,mode='ops_search')
+            return self.say(session,chat,'بخشی از عنوان هزینه را بفرستید.')
+        if action in ('list','archive') and numeric:
+            search = state.data.get('search','') if action=='list' and state.data.get('mode')=='ops_results' else ''
+            return self.topics(session,chat,action,int(args[0]),int(args[1]) if len(args)==2 else 0,search=search)
+        if action in ('paid','due') and numeric and len(args)==2:
+            return self.payment_names(session,chat,action,int(args[0]),int(args[1]))
+        if action=='remind' and number:
+            return self.reminder(session,chat,user,state,number)
+        if action=='notify' and len(args)==2 and re.fullmatch('[0-9]{1,9}',args[0]):
+            return self.reminder(session,chat,user,state,int(args[0]),args[1])
         if action in ("report", "export", "close", "open") and number is not None:
-            fee = session.get(Fee, number)
+            fee = session.get(Fee, number, with_for_update=True)
             if not fee:
                 return
             if action in ("close", "open"):
+                if removed(session,number):
+                    return self.say(session,chat,'هزینه حذف شده و قابل بازگشایی نیست.')
                 fee.active = action == "open"
                 self.audit(session, user, "fee_" + action, fee_id=fee.id)
             return self.fee_report(session, chat, user, fee, action == "export")
         prompts = {"dates": "تاریخ شمسی یا ابتدا و انتهای بازه را بفرستید؛ نمونه: ۱۴۰۵/۰۹/۰۱ ۱۴۰۵/۰۹/۰۷",
                    "delegate": "کد ملی دانش‌آموز مسئول را بفرستید.",
                    "title": "عنوان هزینه را وارد کنید (تا ۳۲ نویسه)."}
-        if action == "new":
+        if action == 'new':
+            self.set_state(state)
+            return self.education_say(session,chat,'➕ تعریف هزینه',[
+                [('👥 تمام دانش‌آموزان','ops:everyone')],[('🏫 انتخاب یک یا چند کلاس','ops:classes')],
+                [('📥 قالب عمومی اکسل','ops:blank')],[('📤 بارگذاری هزینه‌ها','ops:uploadfees')],[('🔙 بازگشت','ops:finance')]])
+        if action in ('everyone','classes'):
             if not available(session, self.config):
                 return self.say(session, chat, "ابتدا مالک بات باید یک درگاه پرداخت فعال کند.")
-            action = "title"
+            self.set_state(state,mode='ops_title',everyone=action=='everyone')
+            return self.say(session,chat,prompts['title'])
         if action == "token" and user == self.config.admin_id:
             prompts["token"] = "توکن پرداخت کیف پول بله را از @botfather بگیرید و اینجا بفرستید. توکن ورود بازو را نفرستید."
         if action in ("payping", "custom") and user == self.config.admin_id:
@@ -277,7 +302,8 @@ class OperationsMixin(FeeTools, PaymentsMixin):
         if d.get('room') and d.get('selected'):
             scope += ' | منتخب'
         self.set_state(state, mode="ops_confirm", key=key, targets=targets, scope=scope, title=d["title"], amount=d["amount"], rooms=ids)
-        self.education_say(session, chat, f"{d['title']} | {scope}\n{len(targets)} نفر، هر نفر {d['amount']:,} تومان"
+        warning = duplicate_warning(session,[state.data])
+        self.education_say(session, chat, warning + f"{d['title']} | {scope}\n{len(targets)} نفر، هر نفر {d['amount']:,} تومان"
                            f"\nجمع: {len(targets)*d['amount']:,} تومان", [[("ثبت و اطلاع‌رسانی", "ops:issue:" + key)], [("لغو", "cancel")]])
 
     def preview_fee_file(self, session, chat, state, document):
@@ -296,7 +322,7 @@ class OperationsMixin(FeeTools, PaymentsMixin):
             return self.say(session, chat, f"هیچ هزینه‌ای ثبت نشد. {error}\nفایل را اصلاح و دوباره ارسال کنید.")
         key = secrets.token_hex(6)
         self.set_state(state, mode="ops_batch", key=key, batch=batch)
-        lines = ["📋 پیش‌نمایش هزینه‌ها"]
+        lines = [duplicate_warning(session,batch) + '📋 پیش‌نمایش هزینه‌ها']
         for r in batch[:10]:
             lines.append(f"ردیف {r['row']} | {r['title']} | {r['scope']} | {len(r['targets'])} نفر × {r['amount']:,} تومان")
         if len(batch) > 10:
@@ -358,11 +384,7 @@ class OperationsMixin(FeeTools, PaymentsMixin):
         title = (f"#{fee.id} {fee.title} | {fee.amount:,} تومان\n{fee.audience}\nپرداخت‌شده: {paid} نفر"
                  f" | جمع: {paid*fee.amount:,} تومان\nپرداخت‌نشده: {len(items)-paid-pending} | در انتظار تأیید: {pending}")
         if not export:
-            return self.education_say(session, chat, title, [
-                [('✏️ ویرایش هزینه', f'ops:edit:{fee.id}'), ('👥 تغییر افراد', f'ops:members:{fee.id}')],
-                [('🗑 حذف یا بایگانی', f'ops:remove:{fee.id}')],
-                [("اکسل پرداخت‌ها و بدهی‌ها", f"ops:export:{fee.id}")],
-                [("بستن پرداخت", f"ops:close:{fee.id}") if fee.active else ("بازکردن پرداخت", f"ops:open:{fee.id}")]])
+            return self.report_buttons(session,chat,fee,title)
         if not self.allow(session, chat, ["excel"]):
             return
         classes = defaultdict(list)

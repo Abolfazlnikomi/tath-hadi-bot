@@ -11,7 +11,9 @@ from sqlalchemy import select
 
 from . import excel
 from .features import enabled
-from .models import Bill, Classroom, Enrollment, Fee, Student
+import json
+from .finance_views import PREFIX, removed, archived_ids
+from .models import Setting, Bill, Classroom, Enrollment, Fee, Student
 
 HEADER = ('ردیف', 'نام دانش‌آموز', 'کد ملی', 'کلاس', 'عنوان هزینه', 'مبلغ (تومان)')
 EMPTY = 'بدون عضویت'
@@ -159,7 +161,7 @@ class FeeTools:
         if action == 'guide':
             return tell('فقط ستون‌های زرد را پر کنید: عنوان و مبلغ هر نفر به تومان، بدون جداکننده. هر دو خالی یعنی بدون هزینه. برای دانش‌آموز چندکلاسه یک عنوان را فقط یک بار وارد کنید. فایل‌های جدا را تک‌تک بارگذاری و تأیید کنید.')
         if action == 'sheet':
-            return show('مخاطبان فایل', [('👥 همه دانش‌آموزان','ops:sheetall'), ('🏫 یک یا چند کلاس','ops:sheetrooms'), ('👤 انتخاب دانش‌آموزان','ops:xlsxpeople')])
+            return show('مخاطبان فایل', [('👥 همه دانش‌آموزان','ops:sheetall'), ('🏫 یک یا چند کلاس','ops:sheetrooms')])
         if action == 'sheetall':
             return self.formats(session, chat, state)
         if action == 'sheetrooms':
@@ -192,7 +194,10 @@ class FeeTools:
             if action=='roomreport':
                 lines = ['📊 ' + room.title + ' | اعضای فعلی']
                 totals = defaultdict(int)
+                deleted = archived_ids(session)
                 for student, bill, fee in session.execute(select(Student, Bill, Fee).select_from(Enrollment).join(Student).join(Bill, Bill.student_id==Student.id).join(Fee, Fee.id==Bill.fee_id).where(Enrollment.classroom_id==number).order_by(Student.full_name)):
+                    if fee.id in deleted:
+                        continue
                     status = '✅ پرداخت' if bill.paid_at else '⏳ در جریان' if locked(bill) else '🔴 بدهی' if fee.active else '⚪ بسته'
                     totals[status] += fee.amount
                     lines.append(f'{student.full_name} | {fee.title} | {fee.amount:,} | {status}')
@@ -202,7 +207,7 @@ class FeeTools:
             if action=='roomall':
                 self.set_state(state, mode='ops_title', room=number, selected=None)
                 return tell('عنوان هزینه کلاس را بفرستید.')
-        if action in ('roompick','xlsxpeople'):
+        if action == 'roompick':
             self.set_state(state, mode='ops_people', key=secrets.token_hex(5), selected=[], room=number if action=='roompick' else None)
             return self.students_page(session, chat, state, 0)
         if action=='person' and len(args)==3 and d.get('mode')=='ops_people' and args[0]==d['key'] and re.fullmatch('[0-9]{1,7}',args[1]):
@@ -232,7 +237,7 @@ class FeeTools:
                     return tell('تأیید منقضی شده است.')
                 number = d['fee']
             fee = session.get(Fee, number, with_for_update=True) if number else None
-            if not fee:
+            if not fee or removed(session,number):
                 return tell('هزینه پیدا نشد.')
             bills = list(session.scalars(select(Bill).where(Bill.fee_id==number).order_by(Bill.id).with_for_update()))
             snap = snapshot(fee,bills)
@@ -244,7 +249,7 @@ class FeeTools:
             base = dict(fee=number, snapshot=snap, key=secrets.token_hex(6), change=action)
             if action=='remove':
                 self.set_state(state, mode='ops_change', **base)
-                msg = 'بایگانی و توقف دریافت؛ سوابق محفوظ می‌ماند.' if any(map(locked,bills)) else 'حذف همه صورت‌حساب‌های این هزینه و بایگانی عنوان.'
+                msg = f'حذف غیرقابل بازگشت؛ {sum(not locked(b) for b in bills)} صورت‌حساب آزاد حذف می‌شود. سوابق تراکنش‌ها باقی می‌ماند.'
                 return show(f'{fee.title} | {len(bills)} نفر\n{msg}', [('تأیید', 'ops:apply:'+base['key']), ('لغو','cancel')])
             self.set_state(state, mode='ops_modify', **base)
             return tell('کد ملی افراد را با فاصله وارد کنید. + برای افزودن و - برای حذف، مانند +0012345678 -0012345679' if action=='members' else f'{fee.title} | {fee.amount:,} تومان\nخط اول عنوان جدید و خط دوم مبلغ به تومان را وارد کنید. فقط صورت‌حساب‌های آزاد تغییر می‌کنند.')
@@ -281,10 +286,10 @@ class FeeTools:
         free = [b for b in bills if not locked(b)]
         if d['change']=='remove':
             fee.active = False
-            if len(free)==len(bills):
-                for b in free:
-                    session.delete(b)
-            msg = 'هزینه بایگانی شد.' if len(free)!=len(bills) else 'صورت‌حساب‌ها حذف شدند و عنوان بایگانی شد.'
+            session.add(Setting(key=PREFIX+str(fee.id), value=json.dumps([b.student_id for b in free])))
+            for b in free:
+                session.delete(b)
+            msg = f'هزینه حذف شد؛ {len(free)} صورت‌حساب لغو شد. گزارش محفوظ است.'
         elif d['change']=='edit':
             if not free:
                 return self.say(session, chat, 'صورت‌حساب قابل ویرایش وجود ندارد.')

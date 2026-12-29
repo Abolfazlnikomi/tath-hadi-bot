@@ -18,13 +18,13 @@ TOKEN = "wallet:provider"
 
 
 def valid_bill_notice(session, key, chat):
-    _, fee_id, student_id, user_id = key.split(":")
+    _, fee_id, student_id, user_id, *_ = key.split(":")
     if not enabled(session, 'online_pay'):
         return False
     return session.scalar(select(Bill.id).join(Student).join(Fee, Bill.fee_id == Fee.id).where(
         Bill.student_id == int(student_id), Bill.fee_id == int(fee_id), Bill.paid_at.is_(None),
         Student.active.is_(True), Student.bale_user_id == int(user_id), Student.chat_id == chat,
-        Fee.active.is_(True))) is not None
+        Bill.checkout.is_(None), Bill.payer.is_(None), Bill.tracking.is_(None), Fee.active.is_(True))) is not None
 
 
 def cipher(config):
@@ -94,22 +94,27 @@ class PaymentsMixin:
         self.audit(session, user, "wallet_configured")
         self.say(session, chat, "کیف پول بله تأیید و ذخیره شد.")
 
-    def my_bills(self, session, chat, user, page=0):
+    def my_bills(self, session, chat, user, page=0, kind='mine', anchor=0, detail=None):
         student = bound_student(session, user, chat)
         if not student:
             return self.say(session, chat, "ابتدا وارد حساب دانش‌آموزی شوید.")
-        items = session.execute(select(Bill, Fee).join(Fee).where(
-            Bill.student_id == student.id, Fee.active | Bill.paid_at.is_not(None) | Bill.checkout.is_not(None)
-        ).order_by(Bill.paid_at.is_not(None), Bill.id.desc()).offset(page * 8).limit(9)).all()
+        if detail is None:
+            return self.topics(session,chat,kind,page,anchor,student)
+        bill = session.get(Bill,detail)
+        if not bill or bill.student_id != student.id:
+            return self.say(session,chat,'صورت‌حساب در دسترس نیست.')
+        fee = session.get(Fee,bill.fee_id)
+        kind = 'receipts' if bill.paid_at else 'mine'
         rows = []
-        for bill, fee in items[:8]:
-            label = "✅ رسید" if bill.paid_at else "بررسی" if bill.checkout else "پرداخت"
-            rows.append([(f"{label} | {fee.title} | {fee.amount:,} تومان", f"ops:pay:{bill.id}")])
-        if page:
-            rows.append([("قبلی", f"ops:mine:{page-1}")])
-        if len(items) > 8:
-            rows.append([("بعدی", f"ops:mine:{page+1}")])
-        self.education_say(session, chat, "پرداخت‌های من" if items else "صورت‌حسابی ندارید.", rows or None)
+        title = f'#{fee.id} {fee.title} | {fee.amount:,} تومان'
+        if bill.paid_at:
+            title += f'\n✅ پرداخت شده | پیگیری: {bill.tracking}'
+        elif fee.active:
+            rows.append([('بررسی تراکنش' if bill.checkout else 'پرداخت',f'ops:pay:{detail}')])
+        else:
+            title += '\nپرداخت بسته است.'
+        rows.append([('🔙 هزینه‌های موضوع',f'ops:{kind}:0:{fee.id}')])
+        return self.education_say(session,chat,title,rows)
 
     def pay(self, session, chat, user, identifier, gateway=None):
         student = bound_student(session, user, chat)
@@ -121,7 +126,7 @@ class PaymentsMixin:
             return self.say(session, chat, f"✅ {fee.title} | {fee.amount:,} تومان\nپیگیری: {bill.tracking}")
         if bill.checkout:
             if bill.checkout.startswith("ext:"):
-                if not enabled(session, 'online_pay'):
+                if not fee.active or not enabled(session, 'online_pay'):
                     return self.say(session, chat, 'پرداخت آنلاین غیرفعال است؛ تأیید تراکنش قبلی همچنان انجام می‌شود.')
                 return resume_payment(self, session, chat, user, bill, fee)
             result = self.api.call("inquireTransaction", {"transaction_id": bill.checkout})
