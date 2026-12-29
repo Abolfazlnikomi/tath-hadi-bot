@@ -7,6 +7,7 @@ from datetime import timedelta, timezone
 from sqlalchemy import delete, select
 
 from . import excel
+from .api import BaleError
 from .education import education_date, jalali_day
 from .models import Attendance, Bill, Classroom, Enrollment, Fee, Outbox, RollDelegate, Student
 from .payments import PaymentsMixin, available, label
@@ -16,6 +17,39 @@ from .service import TEHRAN, attendance_label
 FINANCE = "💳 مدیریت مالی"
 PAYMENTS = "💳 پرداخت‌های من"
 ROLLS = "📋 حضور و غیاب همه کلاس‌ها"
+
+
+def fee_batch(session, records, limit):
+    students = {s.id: s for s in session.scalars(select(Student).where(Student.active.is_(True)).order_by(Student.id))}
+    by_code = {s.national_id: s for s in students.values()}
+    classes = defaultdict(list)
+    names = {r["target"] for r in records if r["audience"] == "کلاس"}
+    if names:
+        for name, sid in session.execute(select(Classroom.title, Enrollment.student_id).join(Enrollment)
+                                         .where(Classroom.title.in_(names)).order_by(Enrollment.student_id)):
+            if sid in students:
+                classes[name].append(sid)
+    batch, seen = [], {}
+    for r in records:
+        target = r["target"]
+        if r["audience"] == "همه":
+            ids, scope = list(students), "همه دانش‌آموزان فعال"
+        elif r["audience"] == "کلاس":
+            ids, scope = classes[target], "کلاس " + target
+        else:
+            student = by_code.get(target)
+            ids, scope = ([student.id], student.full_name) if student else ([], "")
+        if not ids:
+            raise excel.ExcelError(f"ردیف {r['row']}: مخاطب پیدا نشد یا دانش‌آموز فعالی ندارد.")
+        if len(seen) + len(ids) > limit:
+            raise excel.ExcelError(f"در هر فایل حداکثر {limit} صورت‌حساب مجاز است.")
+        for sid in ids:
+            key = r["title"], sid
+            if key in seen:
+                raise excel.ExcelError(f"ردیف‌های {seen[key]} و {r['row']}: هزینهٔ تکراری برای {students[sid].full_name}.")
+            seen[key] = r["row"]
+        batch.append({**r, "scope": scope, "targets": ids})
+    return batch, students
 
 
 class OperationsMixin(PaymentsMixin):
@@ -29,10 +63,13 @@ class OperationsMixin(PaymentsMixin):
                 [("تعیین یا لغو مسئول با کد ملی", "ops:delegate")]])
             return
         ready = available(session, self.config)
-        rows = [[("➕ تعریف هزینه", "ops:new"), ("گزارش هزینه‌ها", "ops:list:0")]]
+        rows = [[("➕ تعریف هزینه", "ops:new")],
+                [("📥 تعریف هزینه با اکسل", "ops:fees")],
+                [("📊 گزارش هزینه‌ها", "ops:list:0")]]
         if user == self.config.admin_id:
             rows.append([("تنظیم توکن پرداخت بله", "ops:token")])
-            rows.append([("توکن پی‌پینگ", "ops:payping"), ("درگاه دیگر", "ops:custom")])
+            rows.append([("توکن پی‌پینگ", "ops:payping")])
+            rows.append([("درگاه دیگر", "ops:custom")])
         self.education_say(session, chat, FINANCE + (" | " + "، ".join(map(label, ready)) if ready else " | درگاه فعالی ندارید."), rows)
 
     @staticmethod
@@ -106,6 +143,8 @@ class OperationsMixin(PaymentsMixin):
         mode = d["mode"]
         if mode == "ops_token":
             return self.wallet_setup(session, chat, user, state, text, message)
+        if mode == "ops_fees":
+            return self.preview_fee_file(session, chat, state, message.get("document"))
         if mode == "ops_dates":
             try:
                 days = [education_date(t) for t in text.split()]
@@ -154,6 +193,20 @@ class OperationsMixin(PaymentsMixin):
             return self.pay(session, chat, user, int(args[0]), args[1])
         if not admin:
             return self.say(session, chat, "فقط مدیر مجاز است.")
+        if action == "fees":
+            if not self.allow(session, chat, ["excel"]):
+                return
+            if not available(session, self.config):
+                return self.say(session, chat, "ابتدا مالک بات باید یک درگاه پرداخت فعال کند.")
+            names = session.scalars(select(Classroom.title).order_by(Classroom.title))
+            content = excel.workbook("fees", class_names=names)
+            self.set_state(state, mode="ops_fees")
+            return self.finance_file(session, chat, user, content, "fees.xlsx",
+                "📥 هر ردیف یک هزینه است. عنوان و مبلغ هر نفر را به تومان بنویسید و مخاطب را انتخاب کنید.\n"
+                "👥 همه: ستون آخر خالی بماند.\n🏫 کلاس: نام کلاس را از برگهٔ راهنما کپی کنید.\n"
+                "👤 شخص: کد ملی ۱۰ رقمی را وارد کنید.\nفایل تکمیل‌شده را برای پیش‌نمایش بفرستید.")
+        if action == "batch" and state.data.get("mode") == "ops_batch" and args == [state.data["key"]]:
+            return self.issue_batch(session, chat, user, state)
         if action == "pick" and len(args) == 3 and re.fullmatch("[0-9]{1,7}", args[1]) and re.fullmatch(
                 "page|done|one|all|[0-9]{1,9}", args[2]):
             return self.pick(session, chat, user, state, args[0], int(args[1]), args[2])
@@ -206,7 +259,51 @@ class OperationsMixin(PaymentsMixin):
         key = secrets.token_hex(6)
         self.set_state(state, mode="ops_confirm", key=key, targets=targets, scope=scope, title=d["title"], amount=d["amount"])
         self.education_say(session, chat, f"{d['title']} | {scope}\n{len(targets)} نفر، هر نفر {d['amount']:,} تومان"
-                           f"\nجمع: {len(targets)*d['amount']:,} تومان", [[("ثبت و اطلاع‌رسانی", "ops:issue:" + key), ("لغو", "cancel")]])
+                           f"\nجمع: {len(targets)*d['amount']:,} تومان", [[("ثبت و اطلاع‌رسانی", "ops:issue:" + key)], [("لغو", "cancel")]])
+
+    def preview_fee_file(self, session, chat, state, document):
+        if not self.allow(session, chat, ["excel"]):
+            return
+        if not isinstance(document, dict) or not document:
+            return self.say(session, chat, "فایل اکسل تکمیل‌شدهٔ هزینه‌ها را بفرستید.")
+        try:
+            records = excel.parse(self.api.download(document), "fees", None, self.config.max_excel_rows)["rows"]
+            batch, _ = fee_batch(session, records, self.config.max_excel_rows)
+        except BaleError as error:
+            if error.code not in (400, 403, 404):
+                raise
+            return self.say(session, chat, "دانلود از بله ممکن نشد. فایل را دوباره بفرستید.")
+        except ValueError as error:
+            return self.say(session, chat, f"هیچ هزینه‌ای ثبت نشد. {error}\nفایل را اصلاح و دوباره ارسال کنید.")
+        key = secrets.token_hex(6)
+        self.set_state(state, mode="ops_batch", key=key, batch=batch)
+        lines = ["📋 پیش‌نمایش هزینه‌ها"]
+        for r in batch[:10]:
+            lines.append(f"ردیف {r['row']} | {r['title']} | {r['scope']} | {len(r['targets'])} نفر × {r['amount']:,} تومان")
+        if len(batch) > 10:
+            lines.append(f"و {len(batch)-10} ردیف دیگر از فایل")
+        count = sum(len(r["targets"]) for r in batch)
+        total = sum(len(r["targets"]) * r["amount"] for r in batch)
+        people = len({sid for r in batch for sid in r["targets"]})
+        lines.append(f"\n{len(batch)} هزینه | {people} نفر | {count} صورت‌حساب\nجمع: {total:,} تومان")
+        self.education_say(session, chat, "\n".join(lines),
+                           [[("ثبت و اطلاع‌رسانی", "ops:batch:" + key)], [("لغو", "cancel")]])
+
+    def issue_batch(self, session, chat, user, state):
+        batch = state.data["batch"]
+        self.set_state(state)
+        if not self.allow(session, chat, ["excel"]):
+            return
+        try:
+            current, students = fee_batch(session, batch, self.config.max_excel_rows)
+        except excel.ExcelError as error:
+            return self.say(session, chat, f"هیچ هزینه‌ای ثبت نشد. {error}")
+        if current != batch or not available(session, self.config):
+            return self.say(session, chat, "مخاطبان یا وضعیت درگاه تغییر کرده است؛ فایل را دوباره بررسی کنید.")
+        for item in batch:
+            self.create_fee(session, user, item, [students[sid] for sid in item["targets"]])
+        count = sum(len(r["targets"]) for r in batch)
+        self.say(session, chat, f"✅ {len(batch)} هزینه ثبت و {count} صورت‌حساب صادر شد.")
 
     def issue_fee(self, session, chat, user, state):
         d = state.data
@@ -214,6 +311,10 @@ class OperationsMixin(PaymentsMixin):
         self.set_state(state)
         if len(students) != len(d["targets"]) or not available(session, self.config):
             return self.say(session, chat, "اطلاعات تغییر کرده است؛ دوباره شروع کنید.")
+        fee = self.create_fee(session, user, d, students)
+        self.say(session, chat, f"هزینهٔ شماره {fee.id} برای {len(students)} نفر ثبت شد.")
+
+    def create_fee(self, session, user, d, students):
         fee = Fee(title=d["title"], amount=d["amount"], audience=d["scope"])
         session.add(fee)
         session.flush()
@@ -225,7 +326,7 @@ class OperationsMixin(PaymentsMixin):
                                    payload={"chat_id": student.chat_id, "text": f"{fee.title} | {fee.amount:,} تومان\nاز «{PAYMENTS}» پرداخت کنید.",
                                             "reply_markup": {"inline_keyboard": [[{"text": PAYMENTS, "callback_data": "ops:mine:0"}]]}}))
         self.audit(session, user, "fee_created", fee_id=fee.id, count=len(students))
-        self.say(session, chat, f"هزینهٔ شماره {fee.id} برای {len(students)} نفر ثبت شد.")
+        return fee
 
     def fee_report(self, session, chat, user, fee, export):
         items = session.execute(select(Bill, Student).outerjoin(Student).where(Bill.fee_id == fee.id)
@@ -251,9 +352,12 @@ class OperationsMixin(PaymentsMixin):
                          "، ".join(classes[b.student_id]), fee.amount, status,
                          jalali_day(when.date()) + when.strftime(" %H:%M") if when else "", b.tracking or b.checkout])
         content = excel.workbook("payments", rows)
+        self.finance_file(session, chat, user, content, f"payments-{fee.id}.xlsx", title)
+
+    def finance_file(self, session, chat, user, content, name, title):
         session.add(Outbox(method="sendDocument", dedupe_key=f"financial:{user}:{secrets.token_hex(8)}",
                            payload={"chat_id": chat, "caption": title[:900], "_file": {
-                               "name": f"payments-{fee.id}.xlsx", "content": base64.b64encode(content).decode()}}))
+                               "name": name, "content": base64.b64encode(content).decode()}}))
 
     def roll_report(self, session, chat, user, start, end):
         if not self.allow(session, chat, ["attendance", "attendance_history"]):
@@ -265,19 +369,25 @@ class OperationsMixin(PaymentsMixin):
         seen = {r[0] for r in rows}
         missing = [name for name in session.scalars(select(Classroom.title).order_by(Classroom.title)) if name not in seen]
         heading = f"حضور و غیاب | {jalali_day(start)} تا {jalali_day(end)} | {len(rows)} ثبت"
-        if missing:
-            self.say(session, chat, "کلاس‌های بدون ثبت در این بازه: " + "، ".join(missing))
-        if not rows:
-            return self.say(session, chat, heading)
-        if len(rows) <= 60 or not self.has_education_excel(session):
-            lines = [heading]
+        export = self.has_education_excel(session)
+        lines = ["📋 " + heading]
+        if len(rows) <= 60 or not export:
             previous = None
             for name, day, status, full_name, _ in rows:
                 if previous != (name, day):
-                    lines.append(f"\n{name} | {day}")
+                    lines.append(f"\n🏫 {name} | {day}")
                     previous = name, day
-                lines.append(f"{full_name} — {status}")
-            self.say(session, chat, "\n".join(lines))
-        if self.has_education_excel(session):
+                icon = "🔴" if status == "غایب" else "🕒" if "تأخیر" in status else "🟢"
+                lines.append(f"{icon} {full_name} — {status}")
+        else:
+            lines.append("جزئیات حضور و غیاب در فایل اکسل آمده است.")
+        lines.append(f"\n📊 کلاس‌های دارای ثبت: {len(seen)} از {len(seen) + len(missing)}")
+        if missing:
+            lines.append("\n━━━━━━━━━━━━━━━━━━")
+            lines.append(f"⚠️ کلاس‌های بدون ثبت حضور و غیاب ({len(missing)})")
+            lines.append("در این بازه برای این کلاس‌ها هیچ رکوردی ثبت نشده؛ این فهرست، فهرست غایبان نیست.")
+            lines.extend(f"🟠 {name}" for name in missing)
+        self.say(session, chat, "\n".join(lines))
+        if rows and export:
             self.education_report_document(session, chat, user, None, "attendance", "all_rolls", rows,
                                            f"attendance-all-{start}-{end}.xlsx", heading)

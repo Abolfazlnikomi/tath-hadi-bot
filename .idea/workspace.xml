@@ -3,6 +3,11 @@
   <component name="ChangeListManager">
     <list default="true" id="df18c4f6-24ab-44b1-ad50-7a1ea56a0574" name="Changes" comment="">
       <change beforePath="$PROJECT_DIR$/.idea/workspace.xml" beforeDir="false" afterPath="$PROJECT_DIR$/.idea/workspace.xml" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/tarhhadibot/schoolbot/bot.py" beforeDir="false" afterPath="$PROJECT_DIR$/tarhhadibot/schoolbot/bot.py" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/tarhhadibot/schoolbot/education_records.py" beforeDir="false" afterPath="$PROJECT_DIR$/tarhhadibot/schoolbot/education_records.py" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/tarhhadibot/schoolbot/excel.py" beforeDir="false" afterPath="$PROJECT_DIR$/tarhhadibot/schoolbot/excel.py" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/tarhhadibot/schoolbot/operations.py" beforeDir="false" afterPath="$PROJECT_DIR$/tarhhadibot/schoolbot/operations.py" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/tarhhadibot/tests/test_bot.py" beforeDir="false" afterPath="$PROJECT_DIR$/tarhhadibot/tests/test_bot.py" afterDir="false" />
     </list>
     <option name="SHOW_DIALOG" value="false" />
     <option name="HIGHLIGHT_CONFLICTS" value="true" />
@@ -64,7 +69,8 @@
       <workItem from="1796941065521" duration="47000" />
       <workItem from="1796941165926" duration="21000" />
       <workItem from="1798471139916" duration="758000" />
-      <workItem from="1798483560294" duration="628000" />
+      <workItem from="1798483560294" duration="1258000" />
+      <workItem from="1798520464439" duration="854000" />
     </task>
     <servers />
   </component>

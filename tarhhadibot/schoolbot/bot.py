@@ -72,7 +72,8 @@ STUDENT_MENU = [
     [CONTACT_BUTTON, REFRESH_BUTTON],
 ]
 ADMIN_MENU = [
-    [FINANCE, ROLLS],
+    [FINANCE],
+    [ROLLS],
     ["🏫 کلاس‌ها", "➕ ایجاد کلاس"],
     [MENTOR_PANEL, "👤 مدیریت دانش‌آموز"],
     ["📅 جلسات", CONSULTATION_BUTTON],

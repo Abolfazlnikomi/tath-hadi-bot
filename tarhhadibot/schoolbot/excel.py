@@ -16,6 +16,7 @@ from .models import MAX_COINS_PER_AWARD
 
 
 HEADERS = {
+    "fees": ["عنوان هزینه", "مبلغ هر نفر (تومان)", "مخاطب", "نام کلاس یا کد ملی"],
     "all_rolls": ["کلاس", "تاریخ شمسی", "وضعیت", "نام و نام خانوادگی", "کد ملی"],
     "payments": ["هزینه", "نام و نام خانوادگی", "کد ملی", "کلاس‌ها", "مبلغ (تومان)", "وضعیت", "زمان پرداخت", "پیگیری"],
     "students": ["نام و نام خانوادگی", "کد ملی", "شماره تماس", "شماره تماس پدر", "شماره تماس مادر", "پایه", "مدرسه"],
@@ -123,7 +124,7 @@ def coin_category_signature(categories):
     return sha256(json.dumps(categories).encode()).hexdigest()
 
 
-def workbook(kind, rows=(), classroom_id=None, session_date=None, *, coin_categories=(), edit_token=None):
+def workbook(kind, rows=(), classroom_id=None, session_date=None, *, coin_categories=(), edit_token=None, class_names=()):
     book = Workbook()
     sheet = book.active
     sheet.title = "داده‌ها"
@@ -157,7 +158,26 @@ def workbook(kind, rows=(), classroom_id=None, session_date=None, *, coin_catego
             sheet[f"{column}2"].number_format = "@"
     sheet.freeze_panes = "A2"
     sheet.auto_filter.ref = sheet.dimensions
-    if kind == "attendance":
+    if kind == "fees":
+        sheet.column_dimensions["D"].number_format = "@"
+        sheet["D2"].number_format = "@"
+        validation = DataValidation(type="list", formula1='"همه,کلاس,شخص"', showErrorMessage=True)
+        sheet.add_data_validation(validation)
+        validation.add("C2:C1048576")
+        guide = book.create_sheet("راهنما")
+        guide.sheet_view.rightToLeft = True
+        guide.column_dimensions["A"].width = 70
+        guide.append(["مبلغ هر نفر را به تومان و بدون جداکننده بنویسید."])
+        guide.append(["برای چند کلاس، هزینه را در ردیف‌های جداگانه وارد کنید."])
+        guide.append(["عنوان یکسان برای یک دانش‌آموز در همین فایل پذیرفته نمی‌شود."])
+        guide.append(["همه: ستون آخر خالی بماند."])
+        guide.append(["کلاس: نام کلاس را از فهرست زیر کپی کنید."])
+        guide.append(["شخص: کد ملی ۱۰ رقمی را با صفرهای اول وارد کنید."])
+        guide.append(["نام کلاس‌ها"])
+        for name in class_names:
+            guide.append([name])
+            guide.cell(guide.max_row, 1).data_type = "s"
+    elif kind == "attendance":
         validation = DataValidation(type="list", formula1='"حاضر,غایب"')
         sheet.add_data_validation(validation)
         validation.add(f"C2:C{max(2, sheet.max_row)}")
@@ -251,7 +271,23 @@ def parse(content, kind, classroom_id, max_rows=10000, *, coin_categories=(), ed
                 raise ExcelError(f"ردیف {index}: استفاده از فرمول مجاز نیست.")
             values = [normalize(cell.value) for cell in cells]
             try:
-                if kind == "student_edit":
+                if kind == "fees":
+                    title, amount, audience, target = values
+                    if not 1 <= len(title) <= 32 or any(ord(c) < 32 for c in title):
+                        raise ExcelError("عنوان هزینه باید یک خط و حداکثر ۳۲ نویسه باشد.")
+                    if not fullmatch(r"[1-9][0-9]{0,9}", amount):
+                        raise ExcelError("مبلغ هر نفر را به تومان، صحیح و بدون جداکننده وارد کنید.")
+                    if audience == "شخص":
+                        target = national_id(target)
+                    elif audience == "کلاس":
+                        target = str(cells[3].value or "").strip()
+                        if not target:
+                            raise ExcelError("نام کلاس را وارد کنید.")
+                    elif audience != "همه" or target:
+                        raise ExcelError("مخاطب باید همه، کلاس یا شخص باشد. برای همه ستون آخر را خالی بگذارید.")
+                    key = title, audience, target
+                    record = dict(title=title, amount=int(amount), audience=audience, target=target, row=index)
+                elif kind == "student_edit":
                     if records or len(cells) != len(expected):
                         raise ExcelError("فقط یک ردیف دانش‌آموز و ستون‌های قالب مجاز است.")
                     key = edit_token

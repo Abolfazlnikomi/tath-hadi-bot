@@ -2778,6 +2778,58 @@ class BotTests(unittest.TestCase):
         with self.sessions() as session:
             self.assertEqual(session.get(Bill, identifier).tracking, "123")
 
+    def test_excel_fees_mixed_audiences_and_repeat_confirmation(self):
+        from schoolbot.models import Bill, Fee
+        owner = self.config.admin_id
+        self.callback("ops:token")
+        self.message("wallet-secret", user=owner)
+        with self.sessions.begin() as session:
+            session.add(Student(national_id="1234567890", full_name="دوم", phone="09111111111"))
+        self.callback("ops:fees")
+        with self.sessions() as session:
+            doc = session.scalar(select(Outbox).where(Outbox.method == "sendDocument"))
+            book = load_workbook(BytesIO(base64.b64decode(doc.payload["_file"]["content"])))
+        self.assertEqual(book["راهنما"]["A5"].value, "ریاضی")
+        sheet = book["داده‌ها"]
+        for index, row in enumerate([["بیمه", "۱۰۰۰", "همه", None], ["کتاب", 2000, "کلاس", "ریاضی"],
+                                     ["اردو", 3000, "شخص", "۰۰۱۲۳۴۵۶۷۸"]], 2):
+            for col, value in enumerate(row, 1):
+                sheet.cell(index, col, value)
+        buf = BytesIO()
+        book.save(buf)
+        self.api.content = buf.getvalue()
+        self.message(None, user=owner, document={"file_id": "fees"})
+        payload = self.last_payload_for(owner)
+        self.assertIn("7,000 تومان", payload["text"])
+        with self.sessions() as session:
+            self.assertIsNone(session.scalar(select(Fee)))
+        confirm = payload["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+        self.callback(confirm)
+        self.callback(confirm)
+        with self.sessions() as session:
+            bills = session.execute(select(Fee.title, Bill.student_id).join(Bill)).all()
+            self.assertEqual(len(bills), 4)
+            self.assertEqual(sorted(title for title, sid in bills if sid != self.student_id), ["بیمه"])
+
+    def test_excel_fees_overlap_and_roster_change(self):
+        from schoolbot.models import Fee
+        owner = self.config.admin_id
+        self.callback("ops:token")
+        self.message("wallet-secret", user=owner)
+        self.callback("ops:fees")
+        rows = [["کتاب", 2000, "کلاس", "ریاضی"], ["کتاب", 3000, "شخص", "0012345678"]]
+        self.api.content = excel.workbook("fees", rows)
+        self.message(None, user=owner, document={"file_id": "fees"})
+        self.assertIn("تکراری", self.latest_text())
+        self.api.content = excel.workbook("fees", rows[:1])
+        self.message(None, user=owner, document={"file_id": "fees"})
+        confirm = self.last_payload_for(owner)["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+        with self.sessions.begin() as session:
+            session.delete(session.get(Enrollment, (self.class_id, self.student_id)))
+        self.callback(confirm)
+        with self.sessions() as session:
+            self.assertIsNone(session.scalar(select(Fee)))
+
     def test_wallet_verification_and_replay(self):
         from schoolbot.models import Bill
         owner = self.config.admin_id

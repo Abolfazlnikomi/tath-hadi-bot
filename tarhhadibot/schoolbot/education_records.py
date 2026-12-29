@@ -125,7 +125,7 @@ class EducationRecordsMixin:
         items = session.execute(query.offset(page * 8).limit(9)).all()
         start, end = previous_week(excel.today()[0])
         text = f"{heading}\n{jalali_day(start)} تا {jalali_day(end - timedelta(days=1))}\n\n"
-        text += "\n".join(f"{title} | {attendance.jalali_date} | {student.full_name}"
+        text += "\n".join(f"🔴 {student.full_name} | {title} | {attendance.jalali_date}"
                           for attendance, student, title, _ in items[:8]) or "در این بازه غیبتی ثبت نشده است."
         prefix = f"ed:weekabsent:{classroom_id}" if classroom_id else "ed:weekall"
         rows, navigation = [], []
