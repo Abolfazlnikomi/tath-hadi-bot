@@ -280,7 +280,10 @@ class Bot(OperationsMixin, MeetingsMixin, CoinsMixin, EducationMixin, MentorRegi
             if not any(key.startswith("forward_") for key in message):
                 self.settle(session, user_id, chat_id, message["successful_payment"])
             return
-        attendance_staff = not admin and attendance_only(session, user_id)
+        restricted_mentor = not admin and attendance_only(session, user_id)
+        # Only unlinked accounts need the attendance-only router. Keep mentor
+        # permissions restricted even when the same chat has a student panel.
+        attendance_staff = restricted_mentor and bound_student(session, user_id, chat_id) is None
         if user_id == self.config.admin_id:
             setting = session.get(Setting, "admin_chat_id")
             if setting:
@@ -315,6 +318,9 @@ class Bot(OperationsMixin, MeetingsMixin, CoinsMixin, EducationMixin, MentorRegi
                 return
             if attendance_staff and not data.startswith("ed:"):
                 self.say(session, chat_id, "این حساب فقط به پنل حضور و غیاب دسترسی دارد.")
+                return
+            if restricted_mentor and data.startswith(("coins:", "mf:", "cs:")):
+                self.say(session, chat_id, "دسترسی به این بخش مجاز نیست.")
                 return
             if not admin and state.data.get("mode") in STUDENT_LOGIN_MODES:
                 self.student_phone_prompt(session, chat_id, state.data["mode"])
@@ -471,6 +477,9 @@ class Bot(OperationsMixin, MeetingsMixin, CoinsMixin, EducationMixin, MentorRegi
                 ]))
             return
         if text in (MENTOR_MEETING_BUTTON, "/mentor_meetings"):
+            if restricted_mentor:
+                self.say(session, chat_id, "دسترسی به جلسات مربیان مجاز نیست.")
+                return
             if admin and text == MENTOR_MEETING_BUTTON:
                 self.parent_meeting_admin(session, chat_id, user_id, state, "mm:list:0")
             else:
@@ -497,6 +506,9 @@ class Bot(OperationsMixin, MeetingsMixin, CoinsMixin, EducationMixin, MentorRegi
             if text == "/start":
                 record_mentor_entry(session, user_id)
             self.set_state(state)
+            if restricted_mentor:
+                self.home(session, chat_id, False, user_id)
+                return
             markup = (self.menu(session, user_id=user_id) if bound_student(session, user_id, chat_id) is not None
                       else self.mentor_menu(session, user_id))
             self.say(session, chat_id, "برای مشاهده کلاس‌ها، پنل خودتان را باز کنید.", markup)
@@ -553,7 +565,7 @@ class Bot(OperationsMixin, MeetingsMixin, CoinsMixin, EducationMixin, MentorRegi
         if state.data.get("mode", "").startswith("consultation_"):
             self.consultation_message(session, chat_id, user_id, state, text)
             return
-        if not admin and (state.data.get("mode") in ("coins_adjust", "coins_revoke_confirm") or
+        if not admin and not restricted_mentor and (state.data.get("mode") in ("coins_adjust", "coins_revoke_confirm") or
                           (state.data.get("mode") == "coins_confirm" and state.data.get("negative"))):
             self.coins_admin_message(session, chat_id, user_id, state, text)
             return
