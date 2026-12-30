@@ -20,6 +20,7 @@ from .models import Base, Student, Classroom, Enrollment, utcnow
 from .education_models import GuardianAccount, GuardianLink, MentorClass
 from .education_access import (
     bound_student,
+    family_recipients,
     class_students,
     class_access,
     mentor_active,
@@ -261,7 +262,17 @@ def _route(bot, s, c, u, state, admin, key, msg):
         for row in buttons + navigation:
             row[0]['callback_data'] = f"px:{nonce}:{row[0]['callback_data']}"
         if admin:
-            buttons[:] = [sum(buttons[i:i+2], []) for i in range(0, len(buttons), 2)]
+            rows = []
+            previous_wide = False
+            for row in buttons:
+                op = actions[row[0]['callback_data'].rsplit(':', 1)[1]]['op']
+                wide = op in ('upload', 'view', 'preview', 'execute', 'download', 'export') or len(row[0]['text']) > 22
+                if not wide and rows and len(rows[-1]) == 1 and not previous_wide:
+                    rows[-1].extend(row)
+                else:
+                    rows.append(row)
+                previous_wide = wide
+            buttons[:] = rows
         if key != "home" or prompt:
             buttons.append(
                 [{"text": "📸 بازگشت به موضوعات", "callback_data": "px:home"}]
@@ -638,11 +649,14 @@ def _route(bot, s, c, u, state, admin, key, msg):
         if "pid" in d:
             subset = [p for p in subset if p.id == d["pid"]]
             check(subset)
+        family_enabled = t.family and enabled(s, 'photos_family')
         if op == "detail":
             if can_send and (single or (admin and enabled(s, "photos_group"))):
+                if admin and family_enabled:
+                    btn('📤 ارسال عکس به خانواده', 'upload', **group, deliver=True)
                 btn(
                     '📤 ارسال عکس برای طرح هادی' if role == 'family' else (
-                        '📤 ثبت عکس در آرشیو' if admin else '📤 ثبت عکس برای مدیریت'
+                        '🔒 ذخیره خصوصی برای مدیریت' if admin else '📤 ثبت عکس برای مدیریت'
                     ),
                     "upload",
                     **group,
@@ -668,30 +682,58 @@ def _route(bot, s, c, u, state, admin, key, msg):
                     btn("دانش‌آموز بعدی", "detail", **ctx, sel=[roster[index].id])
         if op in ("upload", "store"):
             check(can_send and (single or (admin and enabled(s, "photos_group"))))
-            btn("بازگشت به انتخاب", "detail", **group)
+            deliver = bool(d.get('deliver'))
+            check(not deliver or (admin and family_enabled))
+            prompt = dict(op='store', **group, deliver=deliver)
+            mode = ('📤 ارسال مستقیم به دانش‌آموز و خانواده' if deliver else
+                    '🔒 ذخیره خصوصی بدون ارسال' if admin else 'ارسال برای مدیریت')
+            btn('✅ پایان ارسال', 'detail', **group, gallery=True)
             back()
-            if op == "upload":
-                return show(
-                    f"{title} • {t.name}\nعکس با کپشن اختیاری بفرستید. حداکثر ۵ مگابایت JPEG، PNG یا WEBP. انتشار فقط توسط مدیریت.",
-                    dict(op="store", **group),
-                )
+            if op == 'upload' or msg.get('media_group_id'):
+                warning = 'آلبوم پذیرفته نمی‌شود. ' if msg and msg.get('media_group_id') else ''
+                return show(f'{title} • {t.name}\n{mode}\n{warning}عکس‌ها را یکی‌یکی بفرستید. هر عکس حداکثر ۵ مگابایت، JPEG، PNG یا WEBP. در پایان «پایان ارسال» را بزنید.', prompt)
             kind = "photo" if msg.get("photo") else "document"
             item = msg["photo"][-1] if kind == "photo" else msg.get("document", {})
             ref = item.get("file_id")
             check(isinstance(ref, str) and ref)
             data = bot.api._download_file(ref, LIMIT)
             inspect_image(data)
+            if deliver and not enabled(s, 'photos_group') and s.scalar(
+                select(Picture.id).where(Picture.ref == ref, Picture.student.notin_(selected))
+            ):
+                return show('مجوز عکس مشترک فعال نیست. عکس دیگری بفرستید.', prompt)
             count = sum(
                 store(sid, ref, kind, len(data), (msg.get("caption") or "")[:750])
                 for sid in selected
             )
             bot.audit(s, u, "photo_upload", topic=tid, count=count)
-            if admin and count and single:
+            if deliver and count:
                 s.flush()
-                btn('🖼 مشاهده و انتشار عکس', 'view', **group, pid=pics[-1].id)
-            btn("➕ عکس دیگر", "upload", **group)
+                queued = set()
+                for p in pics[-count:]:
+                    p.public = True
+                    x = byid[p.student]
+                    recipients = list(family_recipients(s, r, p.student))
+                    if x.bale_user_id and x.chat_id:
+                        recipients.append((x.bale_user_id, x.chat_id))
+                    for uid, chat in recipients:
+                        if chat in queued:
+                            continue
+                        bot.queue(s, 'sendPhoto' if kind == 'photo' else 'sendDocument', {
+                            'chat_id': chat, kind: ref,
+                            'caption': 'تقدیم به شما' + ('\n' + p.caption if p.caption else ''),
+                            '_photo_guard': [uid, 'family', p.id, ref],
+                        })
+                        queued.add(chat)
+                bot.audit(s, u, 'photo_publish', topic=tid, room=r, count=count)
+                if not queued:
+                    mode = 'در پنل منتشر شد؛ حساب متصل برای دریافت مستقیم وجود ندارد.'
+            if admin and count and single and not deliver:
+                s.flush()
+                btn('🖼 مشاهده عکس خصوصی', 'view', **group, pid=pics[-1].id)
             duplicates = len(selected) - count
-            return show(f'{t.name} | {title}' + (f'\nتکراری: {duplicates}' if duplicates else ''))
+            note = f'\nتکراری: {duplicates} (ارسال نشد)' if duplicates else ''
+            return show(f'{t.name} | {title}\n{mode}{note}\nعکس بعدی را بفرستید یا «پایان ارسال» را بزنید.', prompt)
         if op in ("view", "download"):
             p = subset[0]
             x = byid[p.student]
@@ -729,7 +771,7 @@ def _route(bot, s, c, u, state, admin, key, msg):
                 back()
                 return show("ارسال ZIP تمام شد.")
             labels = {
-                "publish": "📤 انتشار برای دانش‌آموز و خانواده",
+                "publish": "📤 انتشار عکس‌های ذخیره‌شده در پنل خانواده",
                 "hide": "لغو انتشار خانواده",
                 "share": "نمایش به مربیان مجاز کلاس",
                 "unshare": "لغو نمایش به مربیان",
