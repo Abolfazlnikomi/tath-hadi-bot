@@ -180,8 +180,36 @@ def meeting_response_buttons(meeting):
 
 
 def family_response_buttons(invite):
+    if invite.response is not None:
+        return keyboard([[("ویرایش پاسخ", f"my:edit:{invite.meeting_id}:{invite.student_id}")]])
     return keyboard([[(RESPONSES[choice], f"my:r:{invite.meeting_id}:{invite.student_id}:{invite.meeting.revision}:{choice}")
                       for choice in ("yes", "no")]])
+
+
+def unanswered_invitation(session, user_id, chat_id):
+    from .parent_meetings import unanswered_parent_invitation
+
+    if not enabled(session, "meetings"):
+        return None
+    if enabled(session, "my_meetings"):
+        invites = session.scalars(select(MeetingInvite).join(Meeting).where(
+            Meeting.starts_at > utcnow(), Meeting.cancelled.is_(False), MeetingInvite.response.is_(None),
+            MeetingInvite.student_id.in_(family_students(user_id, chat_id)),
+        ).order_by(Meeting.starts_at, Meeting.id, MeetingInvite.student_id))
+        for invite in invites:
+            meeting = invite.meeting
+            keys = [f"familymeeting:{meeting.id}:{invite.student_id}:{user_id}:{meeting.revision}:{stage}"
+                    for stage in ("notice", "three", "one")]
+            if invite.student.bale_user_id == user_id and invite.student.chat_id == chat_id:
+                revision = f":{meeting.revision}" if meeting.revision > 1 else ""
+                keys.extend(f"meeting:{meeting.id}:{invite.student_id}:{stage}{revision}"
+                            for stage in ("notice", "three", "one", "again"))
+            delivered = session.scalar(select(Outbox.id).where(Outbox.dedupe_key.in_(keys), Outbox.status == "sent", or_(
+                Outbox.payload["chat_id"].as_integer() == chat_id, Outbox.payload["chat_id"].as_integer().is_(None),
+            )).limit(1))
+            if delivered is not None:
+                return f"my:view:{meeting.id}:{invite.student_id}"
+    return unanswered_parent_invitation(session, user_id, chat_id)
 
 
 def response_workbook(session, meeting):
@@ -255,65 +283,76 @@ class MeetingsMixin:
         text = "جلسات والدین و دانش‌آموزان" if items else "جلسه‌ای برای نمایش نیست."
         self.say(session, chat_id, text, keyboard(rows) if rows else None)
 
-    def registered_participant(self, session, chat_id, user_id, data):
+    def meeting_edit_prompt(self, session, chat_id, user_id, callback):
+        nonce = secrets.token_hex(8)
+        self.set_state(self.state(session, user_id), mode="rsvp_edit", callback=callback, nonce=nonce)
+        self.say(session, chat_id, "پاسخ جدید را انتخاب کنید. پاسخ قبلی تا ثبت پاسخ جدید معتبر است.",
+                 keyboard([[(RESPONSES[choice], f"me:{nonce}:{choice}") for choice in ("yes", "no")]]))
+
+    def meeting_edit_choice(self, session, chat_id, user_id, state, data):
+        match = re.fullmatch(r"me:([0-9a-f]{16}):(yes|no)", data)
+        if not match or state.data.get("mode") != "rsvp_edit" or match[1] != state.data.get("nonce"):
+            self.say(session, chat_id, "برای تغییر پاسخ، دوباره «ویرایش پاسخ» را بزنید.")
+            return
+        callback = f"{state.data['callback']}:{match[2]}"
+        self.set_state(state)
+        if callback.startswith("my:"):
+            self.registered_participant(session, chat_id, user_id, callback, editing=True)
+        else:
+            self.parent_meeting_participant(session, chat_id, user_id, callback, editing=True)
+
+    def registered_participant(self, session, chat_id, user_id, data, *, editing=False):
         if not self.allow(session, chat_id, ["meetings", "my_meetings"]):
             return
         page = re.fullmatch(r"my:page:([0-9]{1,9})", data)
         if page:
             self.meeting_list(session, chat_id, int(page[1]), user_id)
             return
-        family = re.fullmatch(r"my:(view|r):([0-9]{1,9}):([0-9]{1,9})(?::([0-9]{1,9}):(yes|no))?", data)
+        family = re.fullmatch(r"my:(view|edit|r):([0-9]{1,9}):([0-9]{1,9})(?::([0-9]{1,9}):(yes|no))?", data)
         if family:
             action, meeting_id, student_id, revision, choice = family.groups()
-            invite = session.get(MeetingInvite, (int(meeting_id), int(student_id)))
-            if (invite is None or invite.meeting.cancelled or session.scalar(family_students(user_id, chat_id).where(
-                    Student.id == int(student_id))) is None):
-                self.say(session, chat_id, "این دعوت دیگر در دسترس نیست.")
+            student_id = session.scalar(family_students(user_id, chat_id).where(Student.id == int(student_id)))
+        else:
+            answer = re.fullmatch(r"mr:([0-9]{1,9}):(?:([0-9]{1,9}):)?(yes|no)", data)
+            view = re.fullmatch(r"my:view:([0-9]{1,9})", data)
+            if not (answer or view):
                 return
-            now = utcnow()
-            if action == "view":
-                self.say(session, chat_id, f"دانش‌آموز: {invite.student.full_name}\n{describe(invite.meeting)}"
-                         f"\nپاسخ خانواده: {RESPONSES[invite.response]}",
-                         family_response_buttons(invite) if utc(invite.meeting.starts_at) > now else None)
-            elif revision is None or int(revision) != invite.meeting.revision or utc(invite.meeting.starts_at) <= now:
-                self.say(session, chat_id, "این دعوت منقضی شده است.")
-            elif choice == "no":
-                self.set_state(self.state(session, user_id), mode="rsvp_reason", target="student",
-                               meeting_id=invite.meeting_id, revision=invite.meeting.revision, student_id=invite.student_id)
-                self.say(session, chat_id, "لطفاً علت عدم حضور را بنویسید.")
-            else:
-                self.set_state(self.state(session, user_id))
-                invite.response, invite.response_reason, invite.responded_at = "yes", None, now
-                self.say(session, chat_id, f"✅ پاسخ خانواده ثبت شد: {RESPONSES['yes']}")
+            student_id = session.scalar(select(Student.id).where(Student.active.is_(True),
+                                        Student.bale_user_id == user_id, Student.chat_id == chat_id))
+            action, meeting_id = ("r" if answer else "view"), (answer or view)[1]
+            revision, choice = (answer[2] or "1", answer[3]) if answer else (None, None)
+        invite = session.get(MeetingInvite, (int(meeting_id), student_id), with_for_update=True) if student_id else None
+        if invite is None or invite.meeting.cancelled:
+            self.say(session, chat_id, "این دعوت دیگر در دسترس نیست.")
             return
-        student = session.scalar(select(Student).where(Student.active.is_(True),
-                                  Student.bale_user_id == user_id, Student.chat_id == chat_id))
-        if not student:
-            self.say(session, chat_id, "ابتدا با حساب دانش‌آموز وارد شوید.")
-            return
-        answer = re.fullmatch(r"mr:([0-9]{1,9}):(?:([0-9]{1,9}):)?(yes|no)", data)
-        view = re.fullmatch(r"my:view:([0-9]{1,9})", data)
-        if not (answer or view):
-            return
-        invite = session.get(MeetingInvite, (int((answer or view)[1]), student.id))
+        meeting = invite.meeting
         now = utcnow()
-        if not invite or invite.meeting.cancelled or utc(invite.meeting.starts_at) <= now:
-            self.say(session, chat_id, "این دعوت در دسترس نیست یا زمان پاسخ به پایان رسیده است.")
+        if action == "view":
+            self.say(session, chat_id, f"دانش‌آموز: {invite.student.full_name}\n{describe(meeting)}"
+                     f"\nپاسخ خانواده: {RESPONSES[invite.response]}",
+                     family_response_buttons(invite) if utc(meeting.starts_at) > now else None)
             return
-        if view:
-            self.say(session, chat_id, describe(invite.meeting), meeting_response_buttons(invite.meeting))
+        if utc(meeting.starts_at) <= now:
+            self.say(session, chat_id, "زمان پاسخ به این دعوت به پایان رسیده است.")
             return
-        if int(answer[2] or 1) != invite.meeting.revision:
+        if action == "edit":
+            if invite.response is not None:
+                self.meeting_edit_prompt(session, chat_id, user_id, f"my:r:{meeting.id}:{student_id}:{meeting.revision}")
+            return
+        if revision is None or int(revision) != meeting.revision:
             self.say(session, chat_id, "زمان یا اطلاعات جلسه تغییر کرده؛ از دعوت جدید پاسخ دهید.")
             return
-        if answer[3] == "no":
+        if invite.response is not None and not editing:
+            self.say(session, chat_id, f"پاسخ قبلاً ثبت شده: {RESPONSES[invite.response]}", family_response_buttons(invite))
+            return
+        if choice == "no":
             self.set_state(self.state(session, user_id), mode="rsvp_reason", target="student",
-                           meeting_id=invite.meeting_id, revision=invite.meeting.revision)
+                           meeting_id=meeting.id, revision=meeting.revision, student_id=student_id, editing=editing)
             self.say(session, chat_id, "لطفاً علت عدم حضور را بنویسید؛ تا دلیل ثبت نشود پاسخ شما نهایی نیست.")
             return
         self.set_state(self.state(session, user_id))
         invite.response, invite.response_reason, invite.responded_at = "yes", None, now
-        self.say(session, chat_id, f"✅ پاسخ شما ثبت شد: {RESPONSES['yes']}")
+        self.say(session, chat_id, f"✅ پاسخ شما ثبت شد: {RESPONSES['yes']}", family_response_buttons(invite))
 
     def meeting_reason(self, session, chat_id, user_id, state, text):
         data = state.data
@@ -333,14 +372,17 @@ class MeetingsMixin:
         else:
             student_id = session.scalar(select(Student.id).where(Student.bale_user_id == user_id, Student.chat_id == chat_id,
                                                                  Student.active.is_(True)))
-        invite = session.get(MeetingInvite, (data["meeting_id"], student_id)) if student_id else None
+        invite = session.get(MeetingInvite, (data["meeting_id"], student_id), with_for_update=True) if student_id else None
         self.set_state(state)
         if (invite is None or invite.meeting.cancelled or invite.meeting.revision != data["revision"]
                 or utc(invite.meeting.starts_at) <= utcnow()):
             self.say(session, chat_id, "این دعوت دیگر در دسترس نیست.")
             return
+        if invite.response is not None and not data.get("editing"):
+            self.say(session, chat_id, f"پاسخ قبلاً ثبت شده: {RESPONSES[invite.response]}", family_response_buttons(invite))
+            return
         invite.response, invite.response_reason, invite.responded_at = "no", text, utcnow()
-        self.say(session, chat_id, "✅ پاسخ و علت عدم حضور ثبت شد.")
+        self.say(session, chat_id, "✅ پاسخ و علت عدم حضور ثبت شد.", family_response_buttons(invite))
 
     def meeting_preview(self, session, chat_id, state, audience, slots=None):
         from .parent_meetings import local_time

@@ -26,6 +26,7 @@ from schoolbot.features import COINS_ADMIN_BUTTON, COINS_STUDENT_BUTTON, CONSULT
 from schoolbot.features import CONTACT_BUTTON, HOMEWORK_BUTTON, MY_CLASSES_BUTTON
 from schoolbot.parent_meeting_models import MeetingSection, MentorMeetingStage, ParentMeeting, ParentMeetingClass
 from schoolbot.parent_meetings import local_time
+from schoolbot.photos import PHOTO, Picture, Topic
 from schoolbot.reminders import PHOTO_LIMIT, SmartReminder
 from schoolbot.models import (
     AbsenceRequest, Attendance, Audit, Base, Classroom, CoinAward, CoinCategory, Conversation, Discount, Enrollment,
@@ -121,6 +122,45 @@ class BotTests(unittest.TestCase):
         with self.sessions() as session:
             messages = session.scalars(select(Outbox).where(Outbox.method == "sendMessage").order_by(Outbox.id.desc()))
             return next(item.payload for item in messages if item.payload["chat_id"] == chat_id)
+
+    def test_photo_submission_report_counts_unique_family_senders_across_topics(self):
+        owner = self.config.admin_id
+        with self.sessions.begin() as session:
+            student = session.get(Student, self.student_id)
+            student.bale_user_id = student.chat_id = 25
+            other = Student(national_id="0012345679", full_name="فقط عکس مدیریت", phone="09123456789")
+            empty_class = Classroom(title="کلاس بدون ارسال")
+            topics = [Topic(name=name, rooms=[self.class_id], family=True, receive=True)
+                      for name in ("موضوع یک", "موضوع دو")]
+            session.add_all([other, empty_class, *topics, Setting(key="feature:photos", value="1"),
+                             Setting(key="feature:photos_family", value="1")])
+            session.flush()
+            session.add(Enrollment(classroom_id=self.class_id, student_id=other.id))
+            for index, (topic, student_id, source, actor) in enumerate([
+                (topics[0], student.id, "family", 25), (topics[1], student.id, "family", 75),
+                (topics[0], other.id, "admin", owner), (topics[0], student.id, "staff", 99),
+            ]):
+                session.add(Picture(topic=topic.id, room=self.class_id, student=student_id, actor=actor,
+                                    source=source, ref=f"photo-{index}", kind="photo", size=100, caption=""))
+        self.message(PHOTO, user=owner)
+        self.callback("px:home")
+        buttons = self.last_payload_for(owner)["reply_markup"]["inline_keyboard"]
+        report = next(button["callback_data"] for row in buttons for button in row if "گزارش کلی" in button["text"])
+        self.callback(report, user=25)
+        self.callback(report, user=owner)
+        message = self.last_payload_for(owner)["text"]
+        self.assertIn("ریاضی — 1 از 2 نفر", message)
+        self.assertIn("دانش آموز (2 عکس)", message)
+        self.assertIn("کلاس بدون ارسال — 0 از 0 نفر", message)
+        self.assertNotIn("فقط عکس مدیریت", message)
+        while self.runner.deliver_one():
+            pass
+        documents = [payload for method, payload in self.api.calls if method == "sendDocument"]
+        self.assertEqual([item["chat_id"] for item in documents], [owner])
+        workbook = load_workbook(BytesIO(base64.b64decode(documents[0]["_file"]["content"])))
+        self.assertEqual(list(workbook["خلاصه کلاس‌ها"].values)[1][1:], ("ریاضی", 2, 1, 2))
+        self.assertEqual(list(workbook["فرستندگان"].values)[1:],
+                         [(self.class_id, "ریاضی", self.student_id, "دانش آموز", 2)])
 
     def button_texts(self, payload):
         markup = payload["reply_markup"]

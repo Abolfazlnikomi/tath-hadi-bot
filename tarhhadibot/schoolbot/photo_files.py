@@ -78,6 +78,34 @@ def match_zip(raw, students):
     return matched, skipped
 
 
+def submission_workbook(classes):
+    book = Workbook()
+    summary = book.active
+    summary.title = "خلاصه کلاس‌ها"
+    summary.append(["شناسه کلاس", "کلاس", "دانش‌آموز فعال", "فرستنده", "عکس دریافتی"])
+    details = book.create_sheet("فرستندگان")
+    details.append(["شناسه کلاس", "کلاس", "شناسه دانش‌آموز", "نام دانش‌آموز", "عکس دریافتی"])
+    for room, roster_size, senders in classes:
+        summary.append([room.id, room.title, roster_size, len(senders), sum(count for _, count in senders)])
+        for student, count in senders:
+            details.append([room.id, room.title, student.id, student.full_name, count])
+    for sheet in book:
+        sheet.sheet_view.rightToLeft = True
+        sheet.freeze_panes = "A2"
+        sheet.auto_filter.ref = sheet.dimensions
+        for row in sheet.iter_rows():
+            for cell in row:
+                if isinstance(cell.value, str):
+                    cell.data_type = "s"
+        for column in sheet.columns:
+            sheet.column_dimensions[column[0].column_letter].width = min(50, max(
+                15, max(len(str(cell.value)) for cell in column) + 3,
+            ))
+    content = BytesIO()
+    book.save(content)
+    return content.getvalue()
+
+
 def report(students, rows):
     book = Workbook()
     sheet = book.active

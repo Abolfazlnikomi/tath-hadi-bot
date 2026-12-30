@@ -4,7 +4,7 @@ import time
 from datetime import timedelta
 from traceback import extract_tb
 
-from sqlalchemy import create_engine, func, inspect, select, text
+from sqlalchemy import String, cast, create_engine, func, inspect, or_, select, text
 from sqlalchemy.orm import sessionmaker
 
 from .api import BaleAPI, BaleError
@@ -18,10 +18,10 @@ from .consultation_models import migrate_consultation_bookings
 from .consultations import valid_consultation_delivery, valid_consultation_notice
 from .education_access import valid_education_delivery
 from .features import enabled
-from .meetings import schedule_reminders, valid_delivery, valid_family_delivery
-from .models import Base, Conversation, Inbox, LoginThrottle, Outbox, Setting, utcnow
-from .parent_meetings import parent_delivery_stage, schedule_parent_meetings
-from .parent_meeting_models import migrate_mentor_meeting_history
+from .meetings import schedule_reminders, unanswered_invitation, valid_delivery, valid_family_delivery
+from .models import Base, Conversation, Inbox, LoginThrottle, Meeting, MeetingInvite, Outbox, Setting, Student, utcnow
+from .parent_meetings import has_parent_answer, parent_delivery_stage, schedule_parent_meetings
+from .parent_meeting_models import MentorMeetingStage, ParentMeeting, migrate_mentor_meeting_history
 from .preferences import is_admin
 from .reminders import valid_reminder_delivery
 from .service import discount_delivery_records
@@ -212,6 +212,7 @@ class Runner:
                     session, int(student_id), int(user_id), message.payload,
                 ) if enabled(session, "discounts") else []
             parent_stage = parent_delivery_stage(session, message, utcnow()) if key.startswith("pm:") else None
+            lock_user = int(key.split(":")[1]) if key.startswith("meetinglock:") else None
             coin_notice = coin_delivery_payload(session, message) if key.startswith("coins:") else None
             if (("_photo_guard" in message.payload and not valid_media(session, self.config.admin_id, message.payload))
                     or (discount_records is not None and not discount_records)
@@ -221,6 +222,8 @@ class Runner:
                         and enabled(session, "discounts") and enabled(session, "excel")))
                     or (key.startswith("meeting:") and not valid_delivery(session, message, utcnow()))
                     or (key.startswith("familymeeting:") and not valid_family_delivery(session, message, utcnow()))
+                    or (lock_user is not None and (is_admin(session, lock_user, self.config.admin_id)
+                        or not unanswered_invitation(session, lock_user, message.payload.get("chat_id"))))
                     or (key.startswith("coins:") and coin_notice is None)
                     or (key.startswith("sr:") and not valid_reminder_delivery(session, message, utcnow(), self.config.admin_id))
                     or (key.startswith(("surveyadmin:", "surveynotice:"))
@@ -240,11 +243,25 @@ class Runner:
                 message.status = "expired"
                 message.payload = {}
                 return True
+            recipient = None
+            answered = False
+            if message.method == "sendMessage" and key.startswith(("meeting:", "familymeeting:")):
+                parts = key.split(":")
+                invite = session.get(MeetingInvite, (int(parts[1]), int(parts[2])))
+                recipient = int(parts[3]) if parts[0] == "familymeeting" else session.get(Student, int(parts[2])).bale_user_id
+                answered = invite.response is not None
+            elif message.method == "sendMessage" and parent_stage is not None and parent_stage.stage != "cancel":
+                recipient = int(key.split(":")[3])
+                answered = has_parent_answer(session, session.get(ParentMeeting, parent_stage.meeting_id), recipient,
+                                             isinstance(parent_stage, MentorMeetingStage))
             try:
                 if message.method == BACKUP_METHOD:
                     self.api.call("sendDocument", backup_document(session, self.config, message.payload["chat_id"]))
                 else:
                     payload = coin_notice if coin_notice is not None else message.payload
+                    if answered:
+                        payload = {name: value for name, value in payload.items() if name != "reply_markup"}
+                        payload["text"] = payload["text"].removesuffix("\n\nدر جلسه شرکت می‌کنید؟") + "\n\nپاسخ شما قبلاً ثبت شده است."
                     if "_photo_guard" in payload:
                         payload = dict(payload)
                         payload.pop("_photo_guard")
@@ -286,7 +303,17 @@ class Runner:
                     parent_stage.delivered_at = utcnow()
                 message.status = "sent"
                 message.last_error = None
-                message.payload = {}
+                chat_id = message.payload.get("chat_id")
+                message.payload = {"chat_id": chat_id} if key.startswith(("meeting:", "familymeeting:")) else {}
+                if lock_user is not None:
+                    digest = session.get(Setting, f"menu_digest:{lock_user}:{chat_id}")
+                    if digest is not None:
+                        digest.value = ""
+                if recipient is not None and not answered and not is_admin(session, recipient, self.config.admin_id):
+                    session.add(Outbox(method="sendMessage", dedupe_key=f"meetinglock:{recipient}:{message.id}", payload={
+                        "chat_id": chat_id, "text": "برای باز شدن منوی بات، به دعوت جلسه پاسخ دهید.",
+                        "reply_markup": {"remove_keyboard": True},
+                    }))
         return True
 
     def prune(self):
@@ -294,7 +321,12 @@ class Runner:
 
         cutoff = utcnow() - timedelta(days=30)
         with self.sessions.begin() as session:
-            session.execute(delete(Outbox).where(Outbox.status.in_(("sent", "expired")), Outbox.created_at < cutoff))
+            active_meeting_notice = select(Meeting.id).where(Meeting.starts_at > utcnow(), Meeting.cancelled.is_(False), or_(
+                Outbox.dedupe_key.startswith("meeting:" + cast(Meeting.id, String) + ":"),
+                Outbox.dedupe_key.startswith("familymeeting:" + cast(Meeting.id, String) + ":"),
+            )).exists()
+            session.execute(delete(Outbox).where(Outbox.status.in_(("sent", "expired")), Outbox.created_at < cutoff,
+                                               ~active_meeting_notice))
             highest = session.scalar(select(func.max(Inbox.update_id)))
             if highest is not None:
                 session.execute(delete(Inbox).where(Inbox.status == "done", Inbox.update_id < highest - 10000))

@@ -8,9 +8,10 @@ from sqlalchemy import select
 
 from .api import BaleError
 from .education_access import bound_student
+from .meetings import unanswered_invitation
 from .models import Bill, Fee, Setting, Student, utcnow
 from .features import enabled
-from .preferences import save_setting
+from .preferences import is_admin, save_setting
 from .gateways import endpoints, start_payment, resume_payment
 
 
@@ -167,6 +168,7 @@ class PaymentsMixin:
         payload = query.get("invoice_payload")
         bill = session.scalar(select(Bill).where(Bill.payload == payload).with_for_update()) if isinstance(payload, str) else None
         ok = False
+        meeting_locked = False
         if bill and bill.student_id and not bill.paid_at and bill.checkout in (None, tx):
             student = session.get(Student, bill.student_id)
             fee = session.get(Fee, bill.fee_id)
@@ -175,12 +177,16 @@ class PaymentsMixin:
                   and student.chat_id is not None and (fee.active or bill.checkout == tx) and matches(query, fee)
                   and bool(provider(session, self.config))
                   and not session.scalar(select(Bill.id).where(Bill.checkout == tx, Bill.id != bill.id)))
+            meeting_locked = bool(ok and bill.checkout != tx and not is_admin(session, user, self.config.admin_id)
+                                  and unanswered_invitation(session, user, student.chat_id))
+            ok = ok and not meeting_locked
         answer = {"pre_checkout_query_id": tx, "ok": ok}
         if ok:
             bill.checkout, bill.payer = tx, user
             session.flush()
         else:
-            answer["error_message"] = "پرداخت مجاز نیست یا قبلاً اقدام شده است. پرداخت‌های من را بررسی کنید."
+            answer["error_message"] = ("ابتدا به دعوت جلسه در بات پاسخ دهید." if meeting_locked
+                                       else "پرداخت مجاز نیست یا قبلاً اقدام شده است. پرداخت‌های من را بررسی کنید.")
         self.api.call("answerPreCheckoutQuery", answer)
 
     def settle(self, session, user, chat, payment):
@@ -206,4 +212,6 @@ class PaymentsMixin:
             return
         bill.tracking, bill.paid_at = tracking, utcnow()
         self.audit(session, user, "payment_verified", bill_id=bill.id, amount=fee.amount)
-        self.say(session, chat, f"✅ پرداخت موفقیت‌آمیز بود.\n{fee.title} | {fee.amount:,} تومان\nشماره پیگیری: {tracking}")
+        locked = not is_admin(session, user, self.config.admin_id) and unanswered_invitation(session, user, chat)
+        self.say(session, chat, f"✅ پرداخت موفقیت‌آمیز بود.\n{fee.title} | {fee.amount:,} تومان\nشماره پیگیری: {tracking}",
+                 {"remove_keyboard": True} if locked else None)

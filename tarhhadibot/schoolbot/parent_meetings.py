@@ -149,9 +149,38 @@ def schedule_parent_meetings(session, now=None, only=None):
 
 
 def has_parent_answer(session, meeting, user_id, mentors):
+    return parent_answer(session, meeting, user_id, mentors) is not None
+
+
+def parent_answer(session, meeting, user_id, mentors):
     model, recipient = stage_model(mentors)
-    return session.scalar(select(model.stage).where(model.meeting_id == meeting.id, model.revision == meeting.revision,
-                                                    recipient == user_id, model.response.is_not(None)).limit(1)) is not None
+    return session.scalar(select(model).where(model.meeting_id == meeting.id, model.revision == meeting.revision,
+                                              recipient == user_id, model.response.is_not(None))
+                          .order_by(model.responded_at.desc().nulls_last(), model.stage).limit(1))
+
+
+def unanswered_parent_invitation(session, user_id, chat_id):
+    for mentors, route in ((False, "pf"), (True, "mf")):
+        if mentors:
+            if user_id != chat_id:
+                continue
+            eligible = eligible_mentors().where(Mentor.user_id == user_id).with_only_columns(ParentMeetingClass.meeting_id)
+        else:
+            guardian = session.get(GuardianAccount, user_id)
+            if not enabled(session, "my_meetings") or guardian is None or guardian.chat_id != chat_id:
+                continue
+            eligible = linked_meetings(user_id)
+        model, recipient = stage_model(mentors)
+        stages = select(model).where(model.meeting_id == ParentMeeting.id, model.revision == ParentMeeting.revision,
+                                     recipient == user_id)
+        meeting_id = session.scalar(select(ParentMeeting.id).where(
+            ParentMeeting.starts_at > utcnow(), ParentMeeting.cancelled.is_(False), audience_filter(mentors),
+            ParentMeeting.id.in_(eligible), stages.where(model.delivered_at.is_not(None), model.stage != "cancel").exists(),
+            ~stages.where(model.response.is_not(None)).exists(),
+        ).order_by(ParentMeeting.starts_at, ParentMeeting.id).limit(1))
+        if meeting_id is not None:
+            return f"{route}:view:{meeting_id}"
+    return None
 
 
 def parent_delivery_stage(session, message, now):
@@ -489,7 +518,7 @@ class ParentMeetingsMixin:
         self.audit(session, user_id, f"{'mentor' if mentors else 'parent'}_meeting_{action}", meeting_id=meeting.id, revision=meeting.revision)
         self.say(session, chat_id, "✅ تغییرات ثبت شد.", keyboard([[("مشاهده", f"{route}:view:{meeting.id}")]]))
 
-    def parent_meeting_participant(self, session, chat_id, user_id, data):
+    def parent_meeting_participant(self, session, chat_id, user_id, data, *, editing=False):
         route, action, *args = data.split(":")
         mentors = route == "mf"
         if not self.allow(session, chat_id, ["meetings"] if mentors else ["meetings", "my_meetings"]):
@@ -528,28 +557,40 @@ class ParentMeetingsMixin:
                     ParentMeeting.starts_at.desc()), values[1], f"{route}:section:{values[0]}", "جلسات این بخش",
                     lambda meeting: (f"{meeting.topic[:50]} | {local_time(meeting.starts_at)}", f"{route}:view:{meeting.id}"),
                     [("بازگشت به بخش‌ها", f"{route}:list:0")])
-        elif action in ("view", "r"):
+        elif action in ("view", "edit", "r"):
             values = identifiers(args[:2], ID_MAX, ID_MAX) if action == "r" else identifiers(args, ID_MAX)
             if values is None:
                 return
-            meeting = session.scalar(meetings.where(ParentMeeting.id == values[0]))
+            meeting = session.scalar(meetings.where(ParentMeeting.id == values[0]).with_for_update())
             if meeting is None:
                 self.say(session, chat_id, "جلسه در دسترس نیست.")
                 return
+            answer = parent_answer(session, meeting, user_id, mentors)
+            edit_row = [("ویرایش پاسخ", f"{route}:edit:{meeting.id}")]
             if action == "view":
                 model, recipient_column = stage_model(mentors)
                 rows = [[("بازگشت", f"{route}:section:{meeting.section_id}:0" if mentors else "my:page:0")]]
                 if utc(meeting.starts_at) > utcnow():
-                    for key in reversed(tuple(STAGE_LABELS)):
-                        if find_stage(session, model, recipient_column, meeting.id, meeting.revision, user_id, key):
-                            rows.insert(0, parent_response_row(meeting, key, route))
-                            break
-                self.say(session, chat_id, detail(session, meeting), keyboard(rows))
+                    if answer is not None:
+                        rows.insert(0, edit_row)
+                    else:
+                        for key in reversed(tuple(STAGE_LABELS)):
+                            if find_stage(session, model, recipient_column, meeting.id, meeting.revision, user_id, key):
+                                rows.insert(0, parent_response_row(meeting, key, route))
+                                break
+                self.say(session, chat_id, detail(session, meeting) + f"\nپاسخ شما: {RESPONSES[answer.response if answer else None]}",
+                         keyboard(rows))
+            elif action == "edit":
+                if answer is not None and utc(meeting.starts_at) > utcnow():
+                    self.meeting_edit_prompt(session, chat_id, user_id, f"{route}:r:{meeting.id}:{meeting.revision}:{answer.stage}")
             elif len(args) == 4 and args[2] in STAGE_LABELS and args[3] in ("yes", "no"):
                 now = utcnow()
                 model, recipient_column = stage_model(mentors)
                 if values[1] != meeting.revision or now >= utc(meeting.starts_at):
                     self.say(session, chat_id, "این دعوت منقضی شده است.")
+                    return
+                if answer is not None and not editing:
+                    self.say(session, chat_id, f"پاسخ قبلاً ثبت شده: {RESPONSES[answer.response]}", keyboard([edit_row]))
                     return
                 stage = find_stage(session, model, recipient_column, meeting.id, values[1], user_id, args[2])
                 if stage is None and args[2] == "new":
@@ -561,17 +602,17 @@ class ParentMeetingsMixin:
                 state = self.state(session, user_id)
                 if args[3] == "no":
                     self.set_state(state, mode="rsvp_reason", target=route, meeting_id=meeting.id,
-                                   revision=meeting.revision, stage=args[2])
+                                   revision=meeting.revision, stage=args[2], editing=editing)
                     self.say(session, chat_id, "لطفاً علت عدم حضور را بنویسید؛ بدون دلیل پاسخ ثبت نمی‌شود.")
                     return
                 self.set_state(state)
                 stage.response, stage.response_reason, stage.responded_at = "yes", None, now
-                self.say(session, chat_id, f"✅ پاسخ «{STAGE_LABELS[args[2]]}» ثبت شد: {RESPONSES[args[3]]}")
+                self.say(session, chat_id, f"✅ پاسخ شما ثبت شد: {RESPONSES[args[3]]}", keyboard([edit_row]))
 
     def parent_meeting_reason(self, session, chat_id, user_id, state, text):
         data = state.data
         self.set_state(state)
-        meeting = session.get(ParentMeeting, data["meeting_id"])
+        meeting = session.get(ParentMeeting, data["meeting_id"], with_for_update=True)
         mentors = data["target"] == "mf"
         if (meeting is None or meeting.revision != data["revision"] or meeting.cancelled
                 or utc(meeting.starts_at) <= utcnow() or (session.get(MentorMeeting, meeting.id) is not None) != mentors
@@ -583,5 +624,10 @@ class ParentMeetingsMixin:
         if stage is None:
             self.say(session, chat_id, "این دعوت دیگر در دسترس نیست.")
             return
+        edit = keyboard([[("ویرایش پاسخ", f"{data['target']}:edit:{meeting.id}")]])
+        answer = parent_answer(session, meeting, user_id, mentors)
+        if answer is not None and not data.get("editing"):
+            self.say(session, chat_id, f"پاسخ قبلاً ثبت شده: {RESPONSES[answer.response]}", edit)
+            return
         stage.response, stage.response_reason, stage.responded_at = "no", text, utcnow()
-        self.say(session, chat_id, "✅ پاسخ و علت عدم حضور ثبت شد.")
+        self.say(session, chat_id, "✅ پاسخ و علت عدم حضور ثبت شد.", edit)

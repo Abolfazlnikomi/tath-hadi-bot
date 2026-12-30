@@ -1,7 +1,20 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <project version="4">
   <component name="ChangeListManager">
-    <list default="true" id="df18c4f6-24ab-44b1-ad50-7a1ea56a0574" name="Changes" comment="" />
+    <list default="true" id="df18c4f6-24ab-44b1-ad50-7a1ea56a0574" name="Changes" comment="">
+      <change beforePath="$PROJECT_DIR$/.idea/workspace.xml" beforeDir="false" afterPath="$PROJECT_DIR$/.idea/workspace.xml" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/tarhhadibot/README.md" beforeDir="false" afterPath="$PROJECT_DIR$/tarhhadibot/README.md" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/tarhhadibot/schoolbot/MEETINGS.md" beforeDir="false" afterPath="$PROJECT_DIR$/tarhhadibot/schoolbot/MEETINGS.md" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/tarhhadibot/schoolbot/bot.py" beforeDir="false" afterPath="$PROJECT_DIR$/tarhhadibot/schoolbot/bot.py" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/tarhhadibot/schoolbot/meetings.py" beforeDir="false" afterPath="$PROJECT_DIR$/tarhhadibot/schoolbot/meetings.py" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/tarhhadibot/schoolbot/parent_meetings.py" beforeDir="false" afterPath="$PROJECT_DIR$/tarhhadibot/schoolbot/parent_meetings.py" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/tarhhadibot/schoolbot/payments.py" beforeDir="false" afterPath="$PROJECT_DIR$/tarhhadibot/schoolbot/payments.py" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/tarhhadibot/schoolbot/photo_files.py" beforeDir="false" afterPath="$PROJECT_DIR$/tarhhadibot/schoolbot/photo_files.py" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/tarhhadibot/schoolbot/photos.py" beforeDir="false" afterPath="$PROJECT_DIR$/tarhhadibot/schoolbot/photos.py" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/tarhhadibot/schoolbot/runtime.py" beforeDir="false" afterPath="$PROJECT_DIR$/tarhhadibot/schoolbot/runtime.py" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/tarhhadibot/schoolbot/test_meetings.py" beforeDir="false" afterPath="$PROJECT_DIR$/tarhhadibot/schoolbot/test_meetings.py" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/tarhhadibot/tests/test_bot.py" beforeDir="false" afterPath="$PROJECT_DIR$/tarhhadibot/tests/test_bot.py" afterDir="false" />
+    </list>
     <option name="SHOW_DIALOG" value="false" />
     <option name="HIGHLIGHT_CONFLICTS" value="true" />
     <option name="HIGHLIGHT_NON_ACTIVE_CHANGELIST" value="false" />
@@ -68,6 +81,7 @@
       <workItem from="1798553860775" duration="727000" />
       <workItem from="1798569809339" duration="638000" />
       <workItem from="1798614703126" duration="2095000" />
+      <workItem from="1798630960135" duration="1333000" />
     </task>
     <servers />
   </component>

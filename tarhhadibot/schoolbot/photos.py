@@ -1,5 +1,6 @@
 """Private photo archive. Only the manager can publish an association."""
 
+from collections import defaultdict
 from hashlib import sha256
 from json import dumps
 from zipfile import BadZipFile
@@ -14,6 +15,7 @@ from sqlalchemy import (
     JSON,
     DateTime,
     ForeignKey,
+    func,
     select,
 )
 from .models import Base, Student, Classroom, Enrollment, utcnow
@@ -38,6 +40,7 @@ from .photo_files import (
     attachment,
     export_zip,
     report,
+    submission_workbook,
 )
 
 PHOTO = "📸 عکس من"
@@ -82,6 +85,36 @@ class Picture(Base):
     public = Column(Boolean, default=False)
     shared = Column(Boolean, default=False)
     created = Column(DateTime(timezone=True), default=utcnow)
+
+
+def submission_report(session, rooms):
+    counts = dict(session.execute(select(Enrollment.classroom_id, func.count()).join(Student).where(
+        Student.active.is_(True),
+    ).group_by(Enrollment.classroom_id)).all())
+    senders = defaultdict(list)
+    for room_id, student, count in session.execute(
+        select(Picture.room, Student, func.count(Picture.id))
+        .join(Student, Student.id == Picture.student)
+        .join(Enrollment, (Enrollment.classroom_id == Picture.room) & (Enrollment.student_id == Student.id))
+        .where(Picture.source == "family", Student.active.is_(True))
+        .group_by(Picture.room, Student.id)
+        .order_by(Student.full_name, Student.id)
+    ):
+        senders[room_id].append((student, count))
+    return [(room, counts.get(room.id, 0), senders[room.id]) for room in rooms]
+
+
+def submission_text(classes):
+    lines = ["📊 گزارش کلی دریافت عکس | همه موضوع‌ها",
+             "فقط عکس‌های موجودِ ارسالی دانش‌آموزان فعال یا خانواده‌هایشان شمارش شده‌اند."]
+    if not classes:
+        lines.append("هنوز کلاسی ثبت نشده است.")
+    for room, roster_size, senders in classes:
+        lines.append(f"\n🏫 {room.title} — {len(senders)} از {roster_size} نفر")
+        lines.extend(f"• {student.full_name} ({count} عکس)" for student, count in senders)
+        if not senders:
+            lines.append("هنوز کسی عکس نفرستاده است.")
+    return "\n".join(lines)
 
 
 def photo_menu(s, u, admin):
@@ -325,9 +358,22 @@ def _route(bot, s, c, u, state, admin, key, msg):
         op = d["op"]
         text = ((msg or {}).get("text") or "").strip()
         rooms = list(s.scalars(select(Classroom).order_by(Classroom.title)))
+        if op == "submission_report":
+            check(admin)
+            classes = submission_report(s, rooms)
+            btn("🔄 دریافت دوباره گزارش", "submission_report")
+            show(submission_text(classes))
+            bot.queue(s, "sendDocument", {
+                "chat_id": c,
+                "caption": "گزارش کلی دریافت عکس به تفکیک کلاس",
+                "_file": attachment("photo-submissions.xlsx", submission_workbook(classes),
+                                    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+            })
+            return
         if op == "home":
             if admin and not direct:
                 btn("➕ ایجاد موضوع", "create")
+                btn("📊 گزارش کلی دریافت عکس", "submission_report")
             entries = []
             for t in s.scalars(select(Topic).order_by(Topic.id.desc())):
                 if direct and key not in ('label:' + topic_label(t), f'topic:{t.id}'):

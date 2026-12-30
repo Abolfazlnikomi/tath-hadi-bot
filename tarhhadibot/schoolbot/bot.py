@@ -21,7 +21,7 @@ from .features import (
     DISCOUNTS_ADMIN_BUTTON, FEATURES, HOMEWORK_BUTTON, MY_CLASSES_BUTTON, MY_MEETINGS_BUTTON, REMINDER_BUTTON,
     STUDENT_MEETING_BUTTON, SURVEY_ADMIN_BUTTON, SURVEY_BUTTON, TEXT_FEATURES, callback_features, enabled, state_features,
 )
-from .meetings import MeetingsMixin
+from .meetings import MeetingsMixin, unanswered_invitation
 from .mentor_registration import MENTOR_LOGIN_MODE, STUDENT_LOGIN_BUTTON, MentorRegistrationMixin
 from .models import (
     Attendance, Audit, Bill, Classroom, Conversation, Discount, Enrollment, GlobalDiscount, LoginThrottle, Outbox, Setting,
@@ -113,7 +113,7 @@ class Bot(OperationsMixin, MeetingsMixin, CoinsMixin, EducationMixin, MentorRegi
         session.add(Outbox(method=method, payload=payload))
 
     def say(self, session, chat_id, text, markup=None):
-        if markup is None:
+        if markup is None and not session.info.get("meeting_gate"):
             student = session.scalar(select(Student).where(Student.chat_id == chat_id, Student.active.is_(True)))
             if student and not is_admin(session, student.bale_user_id, self.config.admin_id):
                 markup = self.menu(session, user_id=student.bale_user_id)
@@ -289,6 +289,8 @@ class Bot(OperationsMixin, MeetingsMixin, CoinsMixin, EducationMixin, MentorRegi
         session.info['sent_menus'] = {}
         try:
             result = self._handle(session, update)
+            if session.info.get("meeting_locked"):
+                return result
             cb = update.get('callback_query')
             src = cb if isinstance(cb, dict) else update
             msg = src.get('message')
@@ -327,6 +329,55 @@ class Bot(OperationsMixin, MeetingsMixin, CoinsMixin, EducationMixin, MentorRegi
         finally:
             session.info.pop('handling_menu', None)
             session.info.pop('sent_menus', None)
+            session.info.pop("meeting_locked", None)
+
+    @staticmethod
+    def rsvp_text(session, text):
+        if is_refresh(text) or text.startswith("📸 ") or text in TEXT_FEATURES or text in (
+            PARENT_BUTTON, STUDENT_MEETING_BUTTON, MENTOR_MEETING_BUTTON, MENTOR_PANEL, ATTENDANCE_STAFF_BUTTON,
+            PLAN_BUTTON, SURVEY_BUTTON, SURVEY_ADMIN_BUTTON, PAYMENTS, "🗂 موضوعات عکس", records_button(session),
+        ):
+            return ""
+        return text
+
+    def meeting_gate(self, session, chat_id, user_id, state, *, callback=None, text=""):
+        invitation = unanswered_invitation(session, user_id, chat_id)
+        if invitation is None:
+            if state.data.get("mode") == "rsvp_reason" and state.data.get("required_reply"):
+                self.set_state(state)
+            return False
+        digest = session.get(Setting, f"menu_digest:{user_id}:{chat_id}")
+        if digest is not None:
+            digest.value = ""
+        session.info["meeting_gate"] = True
+        try:
+            if callback and callback.startswith(("mr:", "my:r:", "pf:r:", "mf:r:")):
+                if callback.startswith(("mr:", "my:r:")):
+                    self.registered_participant(session, chat_id, user_id, callback)
+                else:
+                    self.parent_meeting_participant(session, chat_id, user_id, callback)
+            elif callback is None and state.data.get("mode") == "rsvp_reason":
+                reason = self.rsvp_text(session, text)
+                if reason:
+                    self.meeting_reason(session, chat_id, user_id, state, reason)
+            invitation = unanswered_invitation(session, user_id, chat_id)
+            if invitation is not None:
+                session.info["meeting_locked"] = True
+                if state.data.get("mode") == "rsvp_reason":
+                    if not state.data.get("required_reply"):
+                        self.set_state(state, **{**state.data, "required_reply": True})
+                    if callback is None and not self.rsvp_text(session, text):
+                        self.say(session, chat_id, "برای ثبت پاسخ، علت عدم حضور را بنویسید.", {"remove_keyboard": True})
+                else:
+                    self.say(session, chat_id, "برای باز شدن منوی بات، ابتدا به دعوت جلسه پاسخ دهید.",
+                             {"remove_keyboard": True})
+                    if invitation.startswith("my:"):
+                        self.registered_participant(session, chat_id, user_id, invitation)
+                    else:
+                        self.parent_meeting_participant(session, chat_id, user_id, invitation)
+            return True
+        finally:
+            session.info.pop("meeting_gate", None)
 
     def _handle(self, session, update):
         if "pre_checkout_query" in update:
@@ -382,6 +433,9 @@ class Bot(OperationsMixin, MeetingsMixin, CoinsMixin, EducationMixin, MentorRegi
                          {"remove_keyboard": True})
                 return
             data = callback.get("data")
+            if not admin and self.meeting_gate(session, chat_id, user_id, state,
+                                               callback=data if isinstance(data, str) else ""):
+                return
             if not isinstance(data, str) or not data:
                 return
             if admin and self.backup_gate(session, chat_id, user_id, state, callback=data):
@@ -403,8 +457,11 @@ class Bot(OperationsMixin, MeetingsMixin, CoinsMixin, EducationMixin, MentorRegi
             if not admin and state.data.get("mode") == MENTOR_LOGIN_MODE:
                 self.mentor_phone_prompt(session, chat_id, state)
                 return
-            if state.data.get("mode") == "rsvp_reason" and not data.startswith(("mr:", "pf:r:", "mf:r:")):
+            if state.data.get("mode") == "rsvp_reason" and not data.startswith(("mr:", "my:r:", "pf:r:", "mf:r:")):
                 self.say(session, chat_id, "ابتدا علت عدم حضور را بنویسید.")
+                return
+            if data.startswith("me:"):
+                self.meeting_edit_choice(session, chat_id, user_id, state, data)
                 return
             if data.startswith("ops:"):
                 self.operations_callback(session, chat_id, user_id, state, admin, data)
@@ -458,13 +515,15 @@ class Bot(OperationsMixin, MeetingsMixin, CoinsMixin, EducationMixin, MentorRegi
             self.callback(session, chat_id, user_id, state, data)
             return
         raw_text = message.get("text")
-        if not admin and not isinstance(raw_text, str) and state.data.get('mode') != 'px':
-            return
         text = raw_text.strip() if isinstance(raw_text, str) else ""
         text = STUDENT_ALIASES.get(text, text)
         if blocked:
             self.say(session, chat_id, "دسترسی دانش‌آموز به بات غیرفعال است؛ با مدیریت تماس بگیرید.",
                      {"remove_keyboard": True})
+            return
+        if not admin and self.meeting_gate(session, chat_id, user_id, state, text=text):
+            return
+        if not admin and not isinstance(raw_text, str) and state.data.get('mode') != 'px':
             return
         if admin and self.backup_gate(session, chat_id, user_id, state, text=text, document=message.get("document")):
             return
@@ -500,10 +559,7 @@ class Bot(OperationsMixin, MeetingsMixin, CoinsMixin, EducationMixin, MentorRegi
                 self.say(session, chat_id, "این حساب فقط به پنل حضور و غیاب دسترسی دارد.", self.mentor_menu(session, user_id))
             return
         if state.data.get("mode") == "rsvp_reason":
-            reason = "" if text in TEXT_FEATURES or text in (
-                PARENT_BUTTON, MENTOR_MEETING_BUTTON, PLAN_BUTTON, SURVEY_BUTTON, SURVEY_ADMIN_BUTTON, "/polls", "/gantt",
-            ) else text
-            self.meeting_reason(session, chat_id, user_id, state, reason)
+            self.meeting_reason(session, chat_id, user_id, state, self.rsvp_text(session, text))
             return
         if student_account is not None and mentor_active(session, user_id) and state.data.get("mode") in (
                 *STUDENT_LOGIN_MODES, MENTOR_LOGIN_MODE):
