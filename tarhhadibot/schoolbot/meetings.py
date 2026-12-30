@@ -7,13 +7,15 @@ from zoneinfo import ZoneInfo
 
 import jdatetime
 from openpyxl import Workbook
-from sqlalchemy import or_, select
+from sqlalchemy import delete, literal, or_, select, union_all
 from sqlalchemy.orm import joinedload
 
 from . import excel
 from .api import BaleError
+from .education_models import GuardianAccount, GuardianLink
 from .features import enabled
 from .models import Classroom, Meeting, MeetingInvite, Outbox, Student, utcnow
+from .parent_meeting_models import MentorMeeting, ParentMeeting
 from .service import members
 
 
@@ -47,6 +49,18 @@ def keyboard(rows):
     return {"inline_keyboard": [[{"text": label, "callback_data": data} for label, data in row] for row in rows]}
 
 
+def family_students(user_id, chat_id):
+    return select(Student.id).where(Student.active.is_(True), or_(
+        (Student.bale_user_id == user_id) & (Student.chat_id == chat_id),
+        Student.id.in_(select(GuardianLink.student_id).join(GuardianAccount).where(
+            GuardianAccount.user_id == user_id, GuardianAccount.chat_id == chat_id)),
+    ))
+
+
+def remove_meeting_outbox(session, *prefixes):
+    session.execute(delete(Outbox).where(or_(*(Outbox.dedupe_key.startswith(prefix) for prefix in prefixes))))
+
+
 def queue_notice(session, meeting, invite, student, kind):
     if not enabled(session, "my_meetings"):
         return
@@ -71,6 +85,7 @@ def schedule_reminders(session, now=None):
     if not all(enabled(session, feature) for feature in ("meetings", "my_meetings")):
         return
     now = now or utcnow()
+    schedule_family_notices(session, now)
     invites = session.scalars(select(MeetingInvite).join(MeetingInvite.meeting).join(MeetingInvite.student).where(
         Student.active.is_(True), Student.chat_id.is_not(None), Student.bale_user_id.is_not(None),
         Meeting.starts_at > now, Meeting.cancelled.is_(False),
@@ -107,6 +122,43 @@ def schedule_reminders(session, now=None):
             queue_notice(session, meeting, invite, invite.student, "again")
 
 
+def schedule_family_notices(session, now, meeting_ids=None):
+    query = select(MeetingInvite, GuardianAccount).join(MeetingInvite.meeting).join(MeetingInvite.student).join(
+        GuardianLink, GuardianLink.student_id == Student.id,
+    ).join(GuardianAccount, GuardianAccount.user_id == GuardianLink.guardian_id).where(
+        Meeting.starts_at > now, Meeting.cancelled.is_(False), Student.active.is_(True),
+        GuardianAccount.chat_id.is_not(None),
+        or_(Student.chat_id.is_(None), Student.chat_id != GuardianAccount.chat_id),
+    ).options(joinedload(MeetingInvite.meeting).joinedload(Meeting.classroom), joinedload(MeetingInvite.student))
+    if meeting_ids is not None:
+        query = query.where(MeetingInvite.meeting_id.in_(meeting_ids))
+    for invite, guardian in session.execute(query):
+        meeting = invite.meeting
+        remaining = utc(meeting.starts_at) - now
+        stages = [("notice", "📅 دعوت به جلسه")]
+        if remaining <= timedelta(days=1):
+            stages.append(("one", "🔔 یادآوری یک روز مانده به جلسه"))
+        elif remaining <= timedelta(days=3):
+            stages.append(("three", "🔔 یادآوری سه روز مانده به جلسه"))
+        for stage, heading in stages:
+            key = f"familymeeting:{meeting.id}:{invite.student_id}:{guardian.user_id}:{meeting.revision}:{stage}"
+            if session.scalar(select(Outbox.id).where(Outbox.dedupe_key == key)) is None:
+                session.add(Outbox(method="sendMessage", dedupe_key=key, payload={
+                    "chat_id": guardian.chat_id, "text": f"{heading}\nدانش‌آموز: {invite.student.full_name}\n\n{describe(meeting)}",
+                    "reply_markup": family_response_buttons(invite),
+                }))
+
+
+def valid_family_delivery(session, message, now):
+    _, meeting_id, student_id, guardian_id, revision, stage = message.dedupe_key.split(":")
+    invite = session.get(MeetingInvite, (int(meeting_id), int(student_id)))
+    return bool(invite and enabled(session, "meetings") and enabled(session, "my_meetings")
+                and not invite.meeting.cancelled and invite.meeting.revision == int(revision)
+                and now < utc(invite.meeting.starts_at) - (timedelta(days=1) if stage == "three" else timedelta())
+                and session.scalar(family_students(int(guardian_id), message.payload.get("chat_id")).where(
+                    Student.id == int(student_id))) is not None)
+
+
 def valid_delivery(session, message, now):
     _, meeting_id, student_id, kind, *revision = message.dedupe_key.split(":")
     student = session.get(Student, int(student_id))
@@ -127,23 +179,30 @@ def meeting_response_buttons(meeting):
     return keyboard([[(RESPONSES[choice], f"mr:{meeting.id}:{meeting.revision}:{choice}") for choice in ("yes", "no")]])
 
 
+def family_response_buttons(invite):
+    return keyboard([[(RESPONSES[choice], f"my:r:{invite.meeting_id}:{invite.student_id}:{invite.meeting.revision}:{choice}")
+                      for choice in ("yes", "no")]])
+
+
 def response_workbook(session, meeting):
+    from .parent_meetings import local_time
+
     book = Workbook()
     book.remove(book.active)
     sheets = {}
     for response, title in RESPONSES.items():
         sheet = sheets[response] = book.create_sheet(title)
         sheet.sheet_view.rightToLeft = True
-        sheet.append(["کد ملی", "نام و نام خانوادگی", "کلاس", "موضوع", "پاسخ", "علت عدم حضور"])
+        sheet.append(["کد ملی", "نام و نام خانوادگی", "کلاس", "موضوع", "پاسخ", "علت عدم حضور", "زمان شمسی (تهران)"])
         sheet.freeze_panes = "A2"
-        for column in "ABCDEF":
+        for column in "ABCDEFG":
             sheet.column_dimensions[column].width = 28
     for invite in session.scalars(select(MeetingInvite).join(Student).where(
             MeetingInvite.meeting_id == meeting.id).order_by(Student.full_name, Student.id)
             .options(joinedload(MeetingInvite.student))):
         sheet = sheets[invite.response]
         sheet.append([invite.student.national_id, invite.student.full_name, meeting.classroom.title,
-                      meeting.topic, RESPONSES[invite.response], invite.response_reason or ""])
+                      meeting.topic, RESPONSES[invite.response], invite.response_reason or "", local_time(meeting.starts_at)])
         for cell in sheet[sheet.max_row]:
             cell.data_type = "s"
             cell.number_format = "@"
@@ -159,17 +218,33 @@ class MeetingsMixin:
         self.queue(session, "sendDocument", {"chat_id": chat_id, "caption": caption,
                    "_file": {"name": name, "content": base64.b64encode(content).decode("ascii")}})
 
-    def meeting_list(self, session, chat_id, page=0, student=None):
-        query = select(Meeting)
-        if student is not None:
-            query = query.join(MeetingInvite).where(MeetingInvite.student_id == student.id, Meeting.cancelled.is_(False))
-        items = list(session.scalars(query.order_by(Meeting.starts_at.desc(), Meeting.id.desc())
-                                     .offset(page * PAGE_SIZE).limit(PAGE_SIZE + 1)))
-        rows = [[("📅 جلسات والدین", "pm:list:0"), ("📅 جلسات مربیان", "mm:list:0")],
-                [("➕ ثبت جلسه برای دانش‌آموزان", "mt:classes:0")]] if student is None else []
-        prefix = "mt:list" if student is None else "my:page"
-        if student is None:
-            rows.extend([(f"{'لغوشده | ' if item.cancelled else ''}{item.topic[:62]}", f"mt:view:{item.id}")] for item in items[:PAGE_SIZE])
+    def meeting_list(self, session, chat_id, page=0, user_id=None):
+        from .parent_meetings import linked_meetings, local_time
+
+        admin = user_id is None
+        roster = select(Meeting.starts_at, Meeting.id, Meeting.topic, Meeting.cancelled,
+                        literal("mt").label("route"), literal(0).label("student_id"))
+        parent = select(ParentMeeting.starts_at, ParentMeeting.id, ParentMeeting.topic, ParentMeeting.cancelled,
+                        literal("pm"), literal(0)).where(ParentMeeting.id.not_in(select(MentorMeeting.meeting_id)))
+        if not admin:
+            roster = roster.with_only_columns(*list(roster.selected_columns)[:-1], MeetingInvite.student_id).join(
+                MeetingInvite, MeetingInvite.meeting_id == Meeting.id,
+            ).where(MeetingInvite.student_id.in_(family_students(user_id, chat_id)), Meeting.cancelled.is_(False))
+            guardian = session.get(GuardianAccount, user_id)
+            parent = parent.where(ParentMeeting.id.in_(linked_meetings(user_id)) if guardian and guardian.chat_id == chat_id else False)
+        combined = union_all(roster, parent).subquery()
+        items = list(session.execute(select(combined).order_by(combined.c.starts_at.desc(), combined.c.route,
+                     combined.c.id.desc(), combined.c.student_id).offset(page * PAGE_SIZE).limit(PAGE_SIZE + 1)))
+        rows = [[("➕ ثبت جلسه والدین و دانش‌آموزان", "mt:classes:0")],
+                [("📅 جلسات مربیان", "mm:list:0")]] if admin else []
+        prefix = "mt:list" if admin else "my:page"
+        for starts_at, meeting_id, topic, cancelled, route, student_id in items[:PAGE_SIZE]:
+            label = f"{'لغوشده | ' if cancelled else ''}{topic[:31]} | {local_time(starts_at)}"
+            if not admin and student_id:
+                label = f"{session.get(Student, student_id).full_name[:20]} | {label}"
+            callback = f"{route}:view:{meeting_id}" if admin else (
+                f"my:view:{meeting_id}:{student_id}" if student_id else f"pf:view:{meeting_id}")
+            rows.append([(label, callback)])
         nav = []
         if page:
             nav.append(("قبلی", f"{prefix}:{page - 1}"))
@@ -177,27 +252,44 @@ class MeetingsMixin:
             nav.append(("بعدی", f"{prefix}:{page + 1}"))
         if nav:
             rows.append(nav)
-        if student is None:
-            text = "جلسات ثبت‌شده" if items else "هنوز جلسه‌ای ثبت نشده است."
-        else:
-            text = "\n\n".join(describe(item) + "\nپاسخ شما: " +
-                                 RESPONSES[session.get(MeetingInvite, (item.id, student.id)).response]
-                                 for item in items[:PAGE_SIZE]) or "جلسه‌ای برای شما ثبت نشده است."
-            rows = [[(f"پاسخ به «{item.topic[:45]}»", f"my:view:{item.id}")]
-                    for item in items[:PAGE_SIZE] if utc(item.starts_at) > utcnow()] + rows
+        text = "جلسات والدین و دانش‌آموزان" if items else "جلسه‌ای برای نمایش نیست."
         self.say(session, chat_id, text, keyboard(rows) if rows else None)
 
     def registered_participant(self, session, chat_id, user_id, data):
         if not self.allow(session, chat_id, ["meetings", "my_meetings"]):
             return
+        page = re.fullmatch(r"my:page:([0-9]{1,9})", data)
+        if page:
+            self.meeting_list(session, chat_id, int(page[1]), user_id)
+            return
+        family = re.fullmatch(r"my:(view|r):([0-9]{1,9}):([0-9]{1,9})(?::([0-9]{1,9}):(yes|no))?", data)
+        if family:
+            action, meeting_id, student_id, revision, choice = family.groups()
+            invite = session.get(MeetingInvite, (int(meeting_id), int(student_id)))
+            if (invite is None or invite.meeting.cancelled or session.scalar(family_students(user_id, chat_id).where(
+                    Student.id == int(student_id))) is None):
+                self.say(session, chat_id, "این دعوت دیگر در دسترس نیست.")
+                return
+            now = utcnow()
+            if action == "view":
+                self.say(session, chat_id, f"دانش‌آموز: {invite.student.full_name}\n{describe(invite.meeting)}"
+                         f"\nپاسخ خانواده: {RESPONSES[invite.response]}",
+                         family_response_buttons(invite) if utc(invite.meeting.starts_at) > now else None)
+            elif revision is None or int(revision) != invite.meeting.revision or utc(invite.meeting.starts_at) <= now:
+                self.say(session, chat_id, "این دعوت منقضی شده است.")
+            elif choice == "no":
+                self.set_state(self.state(session, user_id), mode="rsvp_reason", target="student",
+                               meeting_id=invite.meeting_id, revision=invite.meeting.revision, student_id=invite.student_id)
+                self.say(session, chat_id, "لطفاً علت عدم حضور را بنویسید.")
+            else:
+                self.set_state(self.state(session, user_id))
+                invite.response, invite.response_reason, invite.responded_at = "yes", None, now
+                self.say(session, chat_id, f"✅ پاسخ خانواده ثبت شد: {RESPONSES['yes']}")
+            return
         student = session.scalar(select(Student).where(Student.active.is_(True),
                                   Student.bale_user_id == user_id, Student.chat_id == chat_id))
         if not student:
             self.say(session, chat_id, "ابتدا با حساب دانش‌آموز وارد شوید.")
-            return
-        page = re.fullmatch(r"my:page:([0-9]{1,9})", data)
-        if page:
-            self.meeting_list(session, chat_id, int(page[1]), student)
             return
         answer = re.fullmatch(r"mr:([0-9]{1,9}):(?:([0-9]{1,9}):)?(yes|no)", data)
         view = re.fullmatch(r"my:view:([0-9]{1,9})", data)
@@ -236,9 +328,12 @@ class MeetingsMixin:
         if data["target"] != "student":
             self.parent_meeting_reason(session, chat_id, user_id, state, text)
             return
-        student = session.scalar(select(Student).where(Student.bale_user_id == user_id, Student.chat_id == chat_id,
-                                                         Student.active.is_(True)))
-        invite = session.get(MeetingInvite, (data["meeting_id"], student.id)) if student else None
+        if "student_id" in data:
+            student_id = session.scalar(family_students(user_id, chat_id).where(Student.id == data["student_id"]))
+        else:
+            student_id = session.scalar(select(Student.id).where(Student.bale_user_id == user_id, Student.chat_id == chat_id,
+                                                                 Student.active.is_(True)))
+        invite = session.get(MeetingInvite, (data["meeting_id"], student_id)) if student_id else None
         self.set_state(state)
         if (invite is None or invite.meeting.cancelled or invite.meeting.revision != data["revision"]
                 or utc(invite.meeting.starts_at) <= utcnow()):
@@ -247,15 +342,19 @@ class MeetingsMixin:
         invite.response, invite.response_reason, invite.responded_at = "no", text, utcnow()
         self.say(session, chat_id, "✅ پاسخ و علت عدم حضور ثبت شد.")
 
-    def meeting_preview(self, session, chat_id, state, audience, codes=None):
+    def meeting_preview(self, session, chat_id, state, audience, codes=None, slots=None):
         draft = state.data["draft"]
         roster = self.meeting_roster(session, draft["classroom_id"], codes)
         nonce = secrets.token_hex(8)
-        self.set_state(state, mode="meeting_confirm", draft=draft, audience=audience, codes=codes, nonce=nonce)
-        proposed = Meeting(classroom=session.get(Classroom, draft["classroom_id"]), topic=draft["topic"],
-                           location=draft["location"], starts_at=datetime.fromisoformat(draft["starts_at"]))
+        self.set_state(state, mode="meeting_confirm", draft=draft, audience=audience, codes=codes, nonce=nonce, slots=slots)
+        if slots is None:
+            proposed = Meeting(classroom=session.get(Classroom, draft["classroom_id"]), topic=draft["topic"],
+                               location=draft["location"], starts_at=datetime.fromisoformat(draft["starts_at"]))
+            heading = describe(proposed)
+        else:
+            heading = f"موضوع: {draft['topic']}\nمکان: {draft['location']}\nتعداد زمان‌های جداگانه: {len(set(slots.values()))}"
         linked = sum(student.chat_id is not None and student.bale_user_id is not None for student in roster)
-        self.say(session, chat_id, f"{describe(proposed)}\n\nدعوت‌شده: {len(roster)} نفر | متصل به بله: {linked} نفر",
+        self.say(session, chat_id, f"{heading}\n\nدعوت‌شده: {len(roster)} نفر | دانش‌آموز متصل به بله: {linked} نفر",
                  keyboard([[("تأیید و ارسال", f"mt:save:{nonce}"), ("لغو", "cancel")]]))
 
     @staticmethod
@@ -278,7 +377,7 @@ class MeetingsMixin:
         if not match:
             return
         action, value = match.groups()
-        if action in ("list", "classes", "choose", "view", "export", "edit", "delete") and not value.isdigit():
+        if action in ("list", "classes", "choose", "view", "export", "edit", "delete", "purge") and not value.isdigit():
             return
         if action in ("list", "classes") and len(value) > 9:
             return
@@ -304,23 +403,28 @@ class MeetingsMixin:
                 return
             self.set_state(state, mode="meeting_topic", draft={"classroom_id": int(value)})
             self.say(session, chat_id, "موضوع جلسه را بفرستید (حداکثر ۲۰۰ نویسه).")
-        elif action == "audience" and mode == "meeting_audience" and value in ("a", "e"):
+        elif action == "audience" and ((mode == "meeting_audience" and value in ("a", "e"))
+                                       or (mode == "meeting_time" and value == "e")):
             draft = state.data["draft"]
             try:
                 if value == "a":
                     self.meeting_preview(session, chat_id, state, "class")
                 elif self.allow(session, chat_id, ["excel"]):
-                    self.meeting_document(session, chat_id, excel.workbook("meeting_invites", classroom_id=draft["classroom_id"]),
-                                          "meeting-invite-template.xlsx", "کد ملی اعضای فعال همین کلاس را در ستون متنی وارد کنید و فایل را بفرستید.")
+                    roster = self.meeting_roster(session, draft["classroom_id"], None)
+                    rows = [(excel.INVALID_XLSX_TEXT.sub("", student.full_name), student.national_id, None, None) for student in roster]
+                    self.meeting_document(session, chat_id, excel.workbook("meeting_slots", rows, classroom_id=draft["classroom_id"]),
+                                          "meeting-invite-template.xlsx", "تاریخ شمسی و ساعت تهران را جلوی افراد منتخب بنویسید (مثال: ۱۴۰۵/۱۰/۱۵ و ۱۷:۳۰). برای افراد دیگر هر دو ستون را خالی بگذارید. نام و کد ملی را تغییر ندهید.")
                     self.set_state(state, mode="meeting_upload", draft=draft)
             except ValueError as error:
                 self.say(session, chat_id, str(error))
         elif action == "save" and mode == "meeting_confirm" and value == state.data["nonce"]:
             draft, codes = state.data["draft"], state.data["codes"]
+            slots = state.data.get("slots")
             if codes is not None and not self.allow(session, chat_id, ["excel"]):
                 return
             now = utcnow()
-            if datetime.fromisoformat(draft["starts_at"]) <= now:
+            times = set(slots.values()) if slots else {draft["starts_at"]}
+            if any(datetime.fromisoformat(start) <= now for start in times):
                 self.set_state(state)
                 self.say(session, chat_id, "زمان جلسه گذشته است؛ جلسه را دوباره تعریف کنید.")
                 return
@@ -329,28 +433,40 @@ class MeetingsMixin:
             except ValueError as error:
                 self.say(session, chat_id, str(error))
                 return
-            meeting = Meeting(**{**draft, "starts_at": datetime.fromisoformat(draft["starts_at"])}, created_at=now)
-            session.add(meeting)
+            meetings = {start: Meeting(**{**draft, "starts_at": datetime.fromisoformat(start)}, created_at=now)
+                        for start in sorted(times)}
+            session.add_all(meetings.values())
             session.flush()
             queued = 0
             for student in roster:
+                meeting = meetings[slots[student.national_id] if slots else draft["starts_at"]]
                 invite = MeetingInvite(meeting_id=meeting.id, student_id=student.id)
                 session.add(invite)
                 if student.chat_id is not None and student.bale_user_id is not None:
                     queue_notice(session, meeting, invite, student, "notice")
                     queued += 1
-            self.audit(session, user_id, "create_meeting", meeting_id=meeting.id, recipients=len(roster),
+            if enabled(session, "my_meetings"):
+                schedule_family_notices(session, now, [item.id for item in meetings.values()])
+            self.audit(session, user_id, "create_meeting", meeting_id=meeting.id, meeting_ids=[item.id for item in meetings.values()], recipients=len(roster),
                        audience=state.data["audience"])
             self.set_state(state)
-            self.say(session, chat_id, f"✅ جلسه ثبت شد. اعلان {queued} نفر در صف است. "
-                     f"{len(roster) - queued} نفر هنوز به بله متصل نیستند.",
-                     keyboard([[("مشاهده جلسه", f"mt:view:{meeting.id}"), ("همه جلسات", "mt:list:0")]]))
+            rows = [[("همه جلسات", "mt:list:0")]]
+            if len(meetings) == 1:
+                rows[0].insert(0, ("مشاهده جلسه", f"mt:view:{meeting.id}"))
+            self.say(session, chat_id, f"✅ {len(meetings)} نوبت برای {len(roster)} نفر ثبت شد.", keyboard(rows))
         elif action == "change" and mode == "meeting_change_confirm" and value == state.data["nonce"]:
             draft = state.data["draft"]
             self.set_state(state)
-            meeting = session.get(Meeting, draft["id"])
-            if not meeting or meeting.cancelled or meeting.revision != draft["revision"]:
+            meeting = session.get(Meeting, draft["id"], with_for_update=True)
+            if not meeting or meeting.revision != draft["revision"] or (meeting.cancelled and not draft.get("purge")):
                 self.say(session, chat_id, "جلسه تغییر کرده یا دیگر در دسترس نیست.")
+                return
+            if draft.get("purge"):
+                session.execute(delete(MeetingInvite).where(MeetingInvite.meeting_id == meeting.id))
+                remove_meeting_outbox(session, f"meeting:{meeting.id}:", f"familymeeting:{meeting.id}:")
+                session.delete(meeting)
+                self.audit(session, user_id, "delete_meeting", meeting_id=meeting.id)
+                self.say(session, chat_id, "✅ جلسه برای همیشه حذف شد.", keyboard([[("همه جلسات", "mt:list:0")]]))
                 return
             if draft.get("cancelled"):
                 meeting.cancelled = True
@@ -366,7 +482,7 @@ class MeetingsMixin:
             meeting.revision += 1
             self.audit(session, user_id, "cancel_meeting" if meeting.cancelled else "edit_meeting", meeting_id=meeting.id)
             self.say(session, chat_id, "✅ تغییرات جلسه ثبت شد.")
-        elif action in ("view", "export", "edit", "delete"):
+        elif action in ("view", "export", "edit", "delete", "purge"):
             meeting = session.get(Meeting, int(value))
             if not meeting:
                 self.say(session, chat_id, "جلسه یافت نشد.")
@@ -375,11 +491,15 @@ class MeetingsMixin:
                 if enabled(session, "excel"):
                     rows.insert(0, [("دریافت اکسل پاسخ‌ها", f"mt:export:{meeting.id}")])
                 if not meeting.cancelled:
-                    rows.insert(0, [("ویرایش", f"mt:edit:{meeting.id}"), ("حذف / لغو", f"mt:delete:{meeting.id}")])
+                    rows.insert(0, [("ویرایش", f"mt:edit:{meeting.id}"), ("لغو جلسه", f"mt:delete:{meeting.id}")])
+                rows.insert(0, [("حذف دائمی", f"mt:purge:{meeting.id}")])
                 self.say(session, chat_id, describe(meeting) + ("\nلغوشده" if meeting.cancelled else ""), keyboard(rows))
             elif action == "export" and self.allow(session, chat_id, ["excel"]):
                 self.meeting_document(session, chat_id, response_workbook(session, meeting),
                                       f"meeting-{meeting.id}-responses.xlsx", "گزارش پاسخ دعوت‌شدگان")
+            elif action == "purge":
+                self.meeting_change_preview(session, chat_id, state, {"id": meeting.id, "revision": meeting.revision, "purge": True},
+                                            "جلسه و تمام پاسخ‌های آن برای همیشه حذف شوند؟ این کار قابل بازگشت نیست.")
             elif action in ("edit", "delete") and not meeting.cancelled:
                 draft = {"id": meeting.id, "revision": meeting.revision}
                 if action == "delete":
@@ -431,7 +551,8 @@ class MeetingsMixin:
                 self.set_state(state, mode="meeting_time", draft=draft)
                 from .parent_meetings import time_prompt
 
-                self.say(session, chat_id, time_prompt())
+                rows = [[("تعیین نوبت هر نفر با اکسل", "mt:audience:e")]] if enabled(session, "excel") else []
+                self.say(session, chat_id, time_prompt(), keyboard(rows) if rows else None)
         elif mode == "meeting_time":
             try:
                 start = parse_start(text)
@@ -454,9 +575,24 @@ class MeetingsMixin:
                 self.say(session, chat_id, "فایل نمونه تکمیل‌شده با پسوند xlsx را بفرستید.")
                 return
             try:
-                parsed = excel.parse(self.api.download(document), "meeting_invites", draft["classroom_id"],
-                                     self.config.max_excel_rows)
-                self.meeting_preview(session, chat_id, state, "excel", [row["national_id"] for row in parsed["rows"]])
+                content = self.api.download(document)
+                parsed = excel.parse(content, "meeting_slots", draft["classroom_id"], self.config.max_excel_rows)
+                names = {student.national_id: excel.normalize(excel.INVALID_XLSX_TEXT.sub("", student.full_name))
+                         for student in self.meeting_roster(session, draft["classroom_id"], None)}
+                slots = {}
+                now = utcnow()
+                for row in parsed["rows"]:
+                    code = row["national_id"]
+                    if names.get(code) != row["name"]:
+                        raise ValueError(f"ردیف {row['row']}: نام و کد ملی را مطابق قالب کلاس نگه دارید.")
+                    try:
+                        start = parse_start(row["time"])
+                        if start <= now:
+                            raise ValueError
+                    except (ValueError, OverflowError) as error:
+                        raise ValueError(f"ردیف {row['row']}: تاریخ شمسی و ساعت آینده را وارد کنید.") from error
+                    slots[code] = start.isoformat()
+                self.meeting_preview(session, chat_id, state, "excel", list(slots), slots)
             except BaleError as error:
                 if error.code not in (400, 403, 404):
                     raise

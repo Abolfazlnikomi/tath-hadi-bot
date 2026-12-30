@@ -4,9 +4,10 @@ from sqlalchemy import func, literal, or_, select
 
 from . import excel
 from .api import BaleError
-from .education_access import FULL_ACCESS_LABEL, FULL_ACCESS_NOTE, grant_full_mentor_access
+from .education_access import FULL_ACCESS_LABEL, FULL_ACCESS_NOTE, grant_full_mentor_access, record_mentor_entry
 from .education_models import Mentor, MentorRegistration
-from .models import utcnow
+from .models import Student, utcnow
+from .preferences import is_admin
 
 MENTOR_LOGIN_MODE = "mentor_login_phone"
 STUDENT_LOGIN_BUTTON = "ورود به‌عنوان دانش‌آموز"
@@ -58,10 +59,10 @@ class MentorRegistrationMixin:
         full_access = option == "full"
         registered = sum(self.save_mentor_registration(session, row, full_access=full_access) for row in pending["rows"])
         self.audit(session, user_id, "mentor_excel_import", count=registered, full_access=full_access)
-        access_note = "\nهنگام اولین ورود، دسترسی کامل به کلاس‌های موجود فعال می‌شود." if full_access else ""
+        access_note = "\nدسترسی کامل افراد متصل همان موقع فعال می‌شود؛ برای بقیه هنگام اولین ورود." if full_access else ""
         self.education_say(session, chat_id, f"ثبت یا به‌روزرسانی: {registered} | حساب‌های قبلاً متصل (بدون تغییر): "
                            f"{len(pending['rows']) - registered}\n"
-                           f"مربیان با کد ملی و شماره تماس ثبت‌شده وارد می‌شوند.{access_note}", [[PENDING_MENTORS]])
+                           f"دانش‌آموزان متصل نیازی به ورود مجدد ندارند.{access_note}", [[ENTERED_MENTORS, PENDING_MENTORS]])
 
     def save_mentor_registration(self, session, row, *, full_access=False):
         registration = session.get(MentorRegistration, row["national_id"], with_for_update=True)
@@ -73,12 +74,54 @@ class MentorRegistrationMixin:
         registration.name, registration.phone = row["name"], row["phone"]
         registration.activation_hash = None
         registration.full_access = full_access
+        student = session.scalar(select(Student).where(Student.national_id == registration.national_id, Student.active.is_(True),
+                                                      Student.bale_user_id.is_not(None), Student.chat_id.is_not(None)))
+        if student is not None and self.link_student_mentor(session, student):
+            self.notify_student_mentor(session, student)
+        return True
+
+    def notify_student_mentor(self, session, student):
+        if is_admin(session, student.bale_user_id, self.config.admin_id):
+            return
+        self.say(session, student.chat_id, "پنل آموزشی مربی برای شما فعال شد؛ نیازی به ورود مجدد نیست.",
+                 self.menu(session, user_id=student.bale_user_id))
+        self.education_classes(session, student.chat_id, student.bale_user_id, None, False)
+
+    def link_student_mentor(self, session, student):
+        if not student.active or student.bale_user_id is None or student.chat_id is None:
+            return False
+        user_id = student.bale_user_id
+        registration = session.get(MentorRegistration, student.national_id, with_for_update=True)
+        mentor = session.get(Mentor, user_id)
+        if mentor is not None and (not mentor.active or mentor.attendance_only):
+            return False
+        if registration is None or registration.user_id is not None:
+            record_mentor_entry(session, user_id)
+            return False
+        occupied = session.scalar(select(MentorRegistration.national_id).where(MentorRegistration.user_id == user_id))
+        if occupied is not None:
+            return False
+        if mentor is None:
+            mentor = Mentor(user_id=user_id, name=registration.name)
+            session.add(mentor)
+            session.flush()
+        mentor.first_login_at = mentor.first_login_at or utcnow()
+        registration.user_id, registration.activation_hash = user_id, None
+        if registration.full_access:
+            grant_full_mentor_access(session, mentor)
         return True
 
     def mentor_login_report(self, session, chat_id, page, *, entered):
         page_size = 15
+        students = session.scalars(select(Student).join(MentorRegistration, MentorRegistration.national_id == Student.national_id)
+                                   .where(MentorRegistration.user_id.is_(None), Student.active.is_(True),
+                                          Student.bale_user_id.is_not(None), Student.chat_id.is_not(None))).all()
+        for student in students:
+            self.link_student_mentor(session, student)
         connected = select(MentorRegistration.user_id).where(MentorRegistration.user_id == Mentor.user_id).exists()
-        has_entered = or_(Mentor.first_login_at.is_not(None), connected)
+        student_entered = select(Student.id).where(Student.bale_user_id == Mentor.user_id, Student.active.is_(True),
+                                                   Student.chat_id.is_not(None)).exists()
+        has_entered = or_(Mentor.first_login_at.is_not(None), connected, student_entered)
         query = select(Mentor.name.label("name"), Mentor.user_id.label("user_id"),
                        literal("").label("registration_key")).where(has_entered if entered else ~has_entered)
         if not entered:

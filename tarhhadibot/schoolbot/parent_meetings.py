@@ -4,13 +4,13 @@ from io import BytesIO
 
 import jdatetime
 from openpyxl import Workbook
-from sqlalchemy import select
+from sqlalchemy import delete, select
 
 from .api import BaleError
 from .education_access import ID_MAX, identifiers
 from .education_models import GuardianAccount, GuardianLink, Mentor, MentorClass
 from .features import enabled
-from .meetings import RESPONSES, TEHRAN, keyboard, parse_start, utc
+from .meetings import RESPONSES, TEHRAN, keyboard, parse_start, remove_meeting_outbox, utc
 from .models import Classroom, Enrollment, Outbox, Student, utcnow
 from .parent_meeting_models import (
     MeetingSection, MentorMeeting, MentorMeetingStage, ParentMeeting, ParentMeetingClass, ParentMeetingStage,
@@ -240,6 +240,11 @@ class ParentMeetingsMixin:
         mentors = route == "mm"
         audience = "مربیان" if mentors else "والدین"
         pending = state.data
+        if not mentors and (action in ("list", "section", "new", "sections", "pick") or (
+                action in ("rooms", "toggle", "next") and "id" not in pending.get("draft", {}))):
+            self.set_state(state)
+            self.meeting_list(session, chat_id)
+            return
         if action == "save":
             if (pending.get("mode") == "parent_confirm" and pending.get("route", "pm") == route
                     and args == [pending.get("nonce")]):
@@ -247,7 +252,7 @@ class ParentMeetingsMixin:
             return
         limits = {"list": (ID_MAX,), "section": (), "new": (), "sections": (ID_MAX,), "pick": (ID_MAX,), "rooms": (ID_MAX,),
                   "toggle": (ID_MAX, ID_MAX), "next": (), "view": (ID_MAX,), "edit": (ID_MAX,),
-                  "delete": (ID_MAX,), "export": (ID_MAX,)}
+                  "delete": (ID_MAX,), "purge": (ID_MAX,), "export": (ID_MAX,)}
         if action not in limits:
             return
         values = identifiers(args, *limits[action])
@@ -306,7 +311,8 @@ class ParentMeetingsMixin:
                     self.meeting_document(session, chat_id, parent_report(session, meeting),
                                           f"{'mentor' if mentors else 'parent'}-meeting-{meeting.id}.xlsx", f"گزارش جامع حضور {audience}")
             elif action == "view":
-                rows = [[("ویرایش", f"{route}:edit:{meeting.id}"), ("حذف / لغو", f"{route}:delete:{meeting.id}")]] if not meeting.cancelled else []
+                rows = [[("ویرایش", f"{route}:edit:{meeting.id}"), ("لغو جلسه", f"{route}:delete:{meeting.id}")]] if not meeting.cancelled else []
+                rows.append([("حذف دائمی", f"{route}:purge:{meeting.id}")])
                 if not mentors and not meeting.cancelled and utc(meeting.starts_at) > utcnow() and enabled(session, "reminders"):
                     rows.append([("🔔 یادآوری هوشمند", f"sr:pick:{meeting.id}")])
                 if enabled(session, "excel"):
@@ -321,7 +327,13 @@ class ParentMeetingsMixin:
                     for stage, label in STAGES.items()
                 )
                 self.say(session, chat_id, detail(session, meeting) + ("\nلغوشده" if meeting.cancelled else f"\n\n{counts}"),
-                         keyboard(rows + [[("بازگشت", f"{route}:list:0")]]))
+                         keyboard(rows + [[("بازگشت", f"{route}:list:0" if mentors else "mt:list:0")]]))
+            elif action == "purge":
+                nonce = secrets.token_hex(8)
+                self.set_state(state, mode="parent_confirm", route=route, nonce=nonce,
+                               draft={"id": meeting.id, "revision": meeting.revision}, purge=True)
+                self.say(session, chat_id, "جلسه و تمام پاسخ‌های آن برای همیشه حذف شوند؟ این کار قابل بازگشت نیست.",
+                         keyboard([[("تأیید حذف", f"{route}:save:{nonce}"), ("لغو", "cancel")]]))
             elif not meeting.cancelled:
                 draft = {"id": meeting.id, "revision": meeting.revision, "section_id": meeting.section_id,
                          "room_ids": [room.id for room in meeting_rooms(session, meeting.id)], "topic": meeting.topic,
@@ -415,10 +427,27 @@ class ParentMeetingsMixin:
         route = pending.get("route", "pm")
         mentors = route == "mm"
         self.set_state(state)
-        meeting = session.get(ParentMeeting, draft["id"]) if "id" in draft else None
-        if "id" in draft and (meeting is None or meeting.cancelled or meeting.revision != draft["revision"]
+        if not mentors and "id" not in draft:
+            self.meeting_list(session, chat_id)
+            return
+        meeting = session.get(ParentMeeting, draft["id"], with_for_update=True) if "id" in draft else None
+        if "id" in draft and (meeting is None or (meeting.cancelled and not pending.get("purge")) or meeting.revision != draft["revision"]
                               or (session.get(MentorMeeting, meeting.id) is not None) != mentors):
             self.say(session, chat_id, "نسخهٔ جلسه تغییر کرده؛ آن را دوباره باز کنید.")
+            return
+        if pending.get("purge"):
+            from .reminders import SmartReminder
+
+            for reminder_id in session.scalars(select(SmartReminder.id).where(SmartReminder.meeting_id == meeting.id)).all():
+                remove_meeting_outbox(session, f"sr:{reminder_id}:")
+            session.execute(delete(SmartReminder).where(SmartReminder.meeting_id == meeting.id))
+            for model in (ParentMeetingStage, MentorMeetingStage, MentorMeeting, ParentMeetingClass):
+                session.execute(delete(model).where(model.meeting_id == meeting.id))
+            remove_meeting_outbox(session, f"pm:{meeting.id}:")
+            session.delete(meeting)
+            self.audit(session, user_id, "delete_parent_meeting", meeting_id=meeting.id, mentors=mentors)
+            self.say(session, chat_id, "✅ جلسه برای همیشه حذف شد.",
+                     keyboard([[("بازگشت به جلسات", "mm:list:0" if mentors else "mt:list:0")]]))
             return
         if pending["delete"]:
             meeting.cancelled = True
@@ -483,7 +512,9 @@ class ParentMeetingsMixin:
                     return
             linked = linked_meetings(user_id)
         meetings = select(ParentMeeting).where(ParentMeeting.id.in_(linked), audience_filter(mentors), ParentMeeting.cancelled.is_(False))
-        if action == "list":
+        if not mentors and action in ("list", "section"):
+            self.meeting_list(session, chat_id, 0, user_id)
+        elif action == "list":
             values = identifiers(args, ID_MAX)
             if values:
                 query = select(MeetingSection).where(MeetingSection.id.in_(meetings.with_only_columns(ParentMeeting.section_id)))
@@ -507,7 +538,7 @@ class ParentMeetingsMixin:
                 return
             if action == "view":
                 model, recipient_column = stage_model(mentors)
-                rows = [[("بازگشت", f"{route}:section:{meeting.section_id}:0")]]
+                rows = [[("بازگشت", f"{route}:section:{meeting.section_id}:0" if mentors else "my:page:0")]]
                 if utc(meeting.starts_at) > utcnow():
                     for key in reversed(tuple(STAGE_LABELS)):
                         if find_stage(session, model, recipient_column, meeting.id, meeting.revision, user_id, key):

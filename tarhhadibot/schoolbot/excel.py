@@ -29,6 +29,7 @@ HEADERS = {
                         "وضعیت ارسال", "اولین ارسال (شمسی، تهران)"],
     "coin_awards": ["کد ملی", "نام و نام خانوادگی"],
     "meeting_invites": ["کد ملی"],
+    "meeting_slots": ["نام و نام خانوادگی", "کد ملی", "تاریخ شمسی", "ساعت تهران"],
     "observations": ["کلاس", "کد ملی", "نام و نام خانوادگی", "تاریخ شمسی", "توضیح"],
     "weekly_absences": ["کلاس", "کد ملی", "نام و نام خانوادگی", "تاریخ شمسی", "علت ثبت‌شده"],
 }
@@ -372,6 +373,16 @@ def parse(content, kind, classroom_id, max_rows=10000, *, coin_categories=(), ed
                         phone = "0" + phone
                     record = mentor_registration_row(name, code, phone)
                     key = record["national_id"]
+                elif kind == "meeting_slots":
+                    name, code, day, hour = values
+                    if not day and not hour:
+                        continue
+                    if not day or not hour:
+                        raise ExcelError("تاریخ و ساعت را هر دو وارد کنید.")
+                    if type(cells[1].value) is int and code.isdigit():
+                        code = code.zfill(10)
+                    key = national_id(code)
+                    record = {"national_id": key, "name": name, "time": f"{day} {hour}", "row": index}
                 else:
                     code = national_id(values[0])
                     if kind == "meeting_invites":

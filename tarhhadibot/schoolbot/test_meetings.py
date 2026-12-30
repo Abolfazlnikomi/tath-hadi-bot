@@ -10,12 +10,12 @@ from sqlalchemy import create_engine, inspect, select
 from . import excel
 from .bot import ADMIN_SETTINGS_BUTTON, REFRESH_BUTTON
 from .config import Config
-from .education_models import GuardianAccount, GuardianLink, Mentor, MentorClass
-from .meetings import RESPONSES, TEHRAN, schedule_reminders
+from .education_models import GuardianAccount, GuardianLink, Mentor, MentorClass, MentorRegistration
+from .meetings import RESPONSES, TEHRAN, schedule_reminders, valid_family_delivery
 from .models import AbsenceRequest, Classroom, Conversation, Enrollment, Meeting, MeetingInvite, Outbox, Setting, Student, utcnow
 from .runtime import Runner
-from .parent_meetings import PHOTO_LIMIT, local_time, parent_delivery_stage, schedule_parent_meetings
-from .parent_meeting_models import MeetingSection, MentorMeetingStage, ParentMeeting, ParentMeetingStage
+from .parent_meetings import local_time, parent_delivery_stage, schedule_parent_meetings
+from .parent_meeting_models import MeetingSection, MentorMeetingStage, ParentMeeting, ParentMeetingClass, ParentMeetingStage
 
 
 class FakeAPI:
@@ -80,10 +80,11 @@ class MeetingTests(unittest.TestCase):
         self.send(admin, date_text)
         self.send(admin, callback=f"mt:audience:{audience}")
         if audience == "e":
-            self.api.content = excel.workbook("meeting_invites", [("0000000000",)], self.room_id)
+            day, hour = date_text.split()
+            self.api.content = excel.workbook("meeting_slots", [("نام", "0000000000", day, hour)], self.room_id)
             self.send(admin, document={"file_id": "fake"})
             self.assertIn("پذیرفته نشد", self.last(admin)["text"])
-            self.api.content = excel.workbook("meeting_invites", [("0012345678",)], self.room_id)
+            self.api.content = excel.workbook("meeting_slots", [("0012345678", "0012345678", day, hour)], self.room_id)
             self.send(admin, document={"file_id": "fake"})
         confirmation = self.last(admin)["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
         self.send(admin, callback=confirmation)
@@ -95,7 +96,8 @@ class MeetingTests(unittest.TestCase):
         admin = self.runner.config.admin_id
         with self.runner.sessions.begin() as session:
             room = Classroom(title="علوم")
-            session.add(room)
+            section = MeetingSection(title="آموزشی")
+            session.add_all([room, section])
             session.flush()
             second = room.id
             session.add(Enrollment(classroom_id=second, student_id=self.student_ids[0]))
@@ -103,23 +105,15 @@ class MeetingTests(unittest.TestCase):
             session.flush()
             for student_id in self.student_ids:
                 session.add(GuardianLink(student_id=student_id, guardian_id=201))
-        self.send(admin, callback="pm:section")
-        self.send(admin, "آموزشی")
-        with self.runner.sessions() as session:
-            section = session.scalar(select(MeetingSection.id))
-        self.send(admin, callback=f"pm:pick:{section}")
-        for room_id in (self.room_id, second):
-            self.send(admin, callback=f"pm:toggle:{room_id}:0")
-        self.send(admin, callback="pm:next")
-        self.assertIn("امروز در تهران", self.last(admin)["text"])
-        self.send(admin, f"معارفه\nسالن\n{local_time(utcnow() + timedelta(days=5))}")
-        self.send(admin, photo=[{"file_id": "big", "file_size": PHOTO_LIMIT + 1}])
-        self.assertIn("حداکثر ۱ مگابایت", self.last(admin)["text"])
-        self.send(admin, photo=[{"file_id": "small", "file_size": 10}])
-        self.assertEqual(self.api.photo, ("small", PHOTO_LIMIT))
+            meeting = ParentMeeting(section_id=section.id, topic="معارفه", location="سالن",
+                                    starts_at=utcnow() + timedelta(days=5), photo_id="small")
+            session.add(meeting)
+            session.flush()
+            for room_id in (self.room_id, second):
+                session.add(ParentMeetingClass(meeting_id=meeting.id, classroom_id=room_id))
+        self.send(admin, "/start")
         def confirm():
             self.send(admin, callback=self.last(admin)["reply_markup"]["inline_keyboard"][0][0]["callback_data"])
-        confirm()
         with self.runner.sessions.begin() as session:
             meeting = session.scalars(select(ParentMeeting)).one()
             meeting_id = meeting.id
@@ -131,8 +125,9 @@ class MeetingTests(unittest.TestCase):
             stages = list(session.scalars(select(ParentMeetingStage)))
             self.assertEqual({item.stage for item in stages}, {"new", "one", "three"})
             self.assertEqual(len(stages), 3)
+        self.send(201, "/family")
         self.send(201, "/family_meetings")
-        self.assertIn("آموزشی", self.last(201)["reply_markup"]["inline_keyboard"][0][0]["text"])
+        self.assertEqual(self.last(201)["reply_markup"]["inline_keyboard"][0][0]["callback_data"], f"pf:view:{meeting_id}")
         self.send(202, callback=f"pf:r:{meeting_id}:1:new:yes")
         self.assertIn("از طریق مدیریت", self.last(202)["text"])
         for stage, answer in (("new", "yes"), ("three", "no"), ("one", "yes")):
@@ -222,10 +217,11 @@ class MeetingTests(unittest.TestCase):
             notices = session.scalars(select(Outbox).where(Outbox.dedupe_key.startswith("meeting:"))).all()
             self.assertEqual(len(notices), 6)
             self.assertEqual(sum("reply_markup" in row.payload for row in notices), 6)
+        self.send(101, "/start")
         self.send(101, "📅 جلسات من")
-        self.assertEqual([button["callback_data"] for button in self.last(101)["reply_markup"]["inline_keyboard"][0]],
-                         ["pf:list:0", "my:page:0"])
-        self.send(101, callback="my:page:0")
+        callback = self.last(101)["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+        self.assertEqual(callback, f"my:view:{meeting_id}:{self.student_ids[0]}")
+        self.send(101, callback=callback)
         self.assertIn("سالن مدرسه", self.last(101)["text"])
         self.send(101, callback=f"mr:{meeting_id}:yes")
         self.send(102, callback=f"mr:{meeting_id}:no")
@@ -242,7 +238,7 @@ class MeetingTests(unittest.TestCase):
     def test_excel_invites_only_selected_student(self):
         meeting_id = self.create("e")
         self.send(102, callback="my:page:0")
-        self.assertIn("جلسه‌ای برای شما ثبت نشده", self.last(102)["text"])
+        self.assertIn("جلسه‌ای برای نمایش نیست", self.last(102)["text"])
         self.send(102, callback=f"mr:{meeting_id}:yes")
         self.assertIn("در دسترس نیست", self.last(102)["text"])
         with self.runner.sessions() as session:
@@ -274,6 +270,102 @@ class MeetingTests(unittest.TestCase):
         self.assertIn(REFRESH_BUTTON, buttons(101))
         self.assertNotIn("📅 جلسات من", buttons(101))
         self.assertNotIn("👥 مدیریت ادمین‌ها", buttons(101))
+
+    def test_unified_excel_slots_and_permanent_delete(self):
+        admin = self.runner.config.admin_id
+        with self.runner.sessions.begin() as session:
+            session.add(GuardianAccount(user_id=201, chat_id=201))
+            session.flush()
+            session.add(GuardianLink(student_id=self.student_ids[0], guardian_id=201))
+        self.send(admin, callback=f"mt:choose:{self.room_id}")
+        self.send(admin, "جلسه خانواده")
+        self.send(admin, "سالن")
+        self.send(admin, callback="mt:audience:e")
+        content = base64.b64decode(self.last(admin, "sendDocument")["_file"]["content"])
+        book = load_workbook(BytesIO(content))
+        sheet = book["داده‌ها"]
+        self.assertEqual(sheet["B2"].value, "0012345678")
+        self.assertEqual(sheet["A3"].value, "0012345679")
+        for index in (2, 3):
+            day, hour = local_time(utcnow() + timedelta(days=index + 3)).split()
+            sheet[f"C{index}"] = day
+            sheet[f"D{index}"] = hour
+        content = BytesIO()
+        book.save(content)
+        book.close()
+        self.api.content = content.getvalue()
+        self.send(admin, document={"file_id": "fake"})
+        self.send(admin, callback=self.last(admin)["reply_markup"]["inline_keyboard"][0][0]["callback_data"])
+        with self.runner.sessions() as session:
+            invites = session.scalars(select(MeetingInvite).order_by(MeetingInvite.student_id)).all()
+            self.assertEqual(len(invites), 2)
+            self.assertNotEqual(invites[0].meeting.starts_at, invites[1].meeting.starts_at)
+            first, second = (invite.meeting_id for invite in invites)
+            notice = session.scalars(select(Outbox).where(Outbox.dedupe_key.startswith("familymeeting:"))).one()
+            self.assertTrue(valid_family_delivery(session, notice, utcnow()))
+        self.send(201, "/family")
+        self.send(201, "📅 جلسات من")
+        rows = self.last(201)["reply_markup"]["inline_keyboard"]
+        view = f"my:view:{first}:{self.student_ids[0]}"
+        self.assertEqual([row[0]["callback_data"] for row in rows], [view])
+        self.send(201, callback=view)
+        answer = self.last(201)["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+        self.send(102, callback=answer)
+        self.assertIn("در دسترس نیست", self.last(102)["text"])
+        self.send(201, callback=answer)
+        self.send(101, "/start")
+        self.send(101, callback=view)
+        self.assertIn(RESPONSES["yes"], self.last(101)["text"])
+        self.send(admin, callback=f"mt:purge:{first}")
+        confirmation = self.last(admin)["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+        self.send(201, callback=confirmation)
+        with self.runner.sessions() as session:
+            self.assertIsNotNone(session.get(Meeting, first))
+        self.send(admin, callback=confirmation)
+        with self.runner.sessions() as session:
+            self.assertIsNone(session.get(Meeting, first))
+            self.assertIsNone(session.get(MeetingInvite, (first, self.student_ids[0])))
+            self.assertIsNone(session.scalar(select(Outbox.id).where(Outbox.dedupe_key.startswith(f"familymeeting:{first}:"))))
+            self.assertIsNotNone(session.get(Meeting, second))
+        self.send(201, callback=answer)
+        self.assertIn("در دسترس نیست", self.last(201)["text"])
+
+    def test_legacy_cancelled_meeting_can_be_permanently_deleted(self):
+        admin = self.runner.config.admin_id
+        with self.runner.sessions.begin() as session:
+            section = MeetingSection(title="قدیمی")
+            session.add(section)
+            session.flush()
+            meeting = ParentMeeting(section_id=section.id, topic="اولیا", location="سالن", starts_at=utcnow(), cancelled=True)
+            session.add(meeting)
+            session.flush()
+            meeting_id = meeting.id
+            session.add(ParentMeetingClass(meeting_id=meeting_id, classroom_id=self.room_id))
+        self.send(admin, "/start")
+        self.send(admin, "📅 جلسات")
+        self.assertIn(f"pm:view:{meeting_id}", [button["callback_data"] for row in
+                      self.last(admin)["reply_markup"]["inline_keyboard"] for button in row])
+        self.send(admin, callback=f"pm:purge:{meeting_id}")
+        self.send(admin, callback=self.last(admin)["reply_markup"]["inline_keyboard"][0][0]["callback_data"])
+        with self.runner.sessions() as session:
+            self.assertIsNone(session.get(ParentMeeting, meeting_id))
+            self.assertIsNone(session.get(ParentMeetingClass, (meeting_id, self.room_id)))
+
+    def test_connected_students_get_mentor_panel_without_login(self):
+        bot = self.runner.bot
+        with self.runner.sessions.begin() as session:
+            bot.save_mentor_registration(session, {"national_id": "0012345678", "name": "مربی اول",
+                                                   "phone": "09123456789"}, full_access=True)
+            session.add(MentorRegistration(national_id="0012345679", name="مربی دوم", phone="09123456789",
+                                           full_access=True))
+        self.assertIn("کلاس‌های پنل آموزشی", self.last(101)["text"])
+        self.send(102, REFRESH_BUTTON)
+        self.assertIn("کلاس‌های پنل آموزشی", self.last(102)["text"])
+        with self.runner.sessions() as session:
+            for user_id, code in ((101, "0012345678"), (102, "0012345679")):
+                self.assertEqual(session.get(MentorRegistration, code).user_id, user_id)
+                self.assertIsNotNone(session.get(Mentor, user_id).first_login_at)
+                self.assertIsNotNone(session.get(MentorClass, (user_id, self.room_id)))
 
     def test_my_meetings_toggle_is_separate_from_admin_meetings(self):
         admin = self.runner.config.admin_id

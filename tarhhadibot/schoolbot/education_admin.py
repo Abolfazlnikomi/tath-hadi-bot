@@ -270,10 +270,9 @@ class EducationAdminMixin:
                 self.say(session, chat_id, "این کد ملی قبلاً به یک حساب متصل شده است؛ اطلاعات تغییر نکرد.")
                 return
             self.audit(session, user_id, "mentor_manual_registration", full_access=full_access)
-            access_note = "\nهنگام اولین ورود، دسترسی کامل به کلاس‌های موجود فعال می‌شود." if full_access else ""
-            self.education_say(session, chat_id, "مربی ثبت شد و با کد ملی و شماره تماس ثبت‌شده می‌تواند وارد شود."
-                               + access_note,
-                               [[PENDING_MENTORS]])
+            access_note = "\nدسترسی کامل افراد متصل همان موقع فعال می‌شود؛ برای بقیه هنگام اولین ورود." if full_access else ""
+            self.education_say(session, chat_id, "مربی ثبت شد. دانش‌آموزان متصل نیازی به ورود مجدد ندارند."
+                               + access_note, [[ENTERED_MENTORS, PENDING_MENTORS]])
         elif operation == "mentor_add":
             if session.get(Mentor, data["mentor_id"]) is not None:
                 self.say(session, chat_id, "این حساب قبلاً ثبت شده است.")
@@ -282,9 +281,13 @@ class EducationAdminMixin:
             full_access = not limited and data.get("full_access", False)
             mentor = Mentor(user_id=data["mentor_id"], name=data["name"], attendance_only=limited)
             session.add(mentor)
+            student = session.scalar(select(Student).where(Student.bale_user_id == mentor.user_id, Student.active.is_(True),
+                                                          Student.chat_id.is_not(None)))
             if full_access:
                 session.flush()
                 grant_full_mentor_access(session, mentor)
+            if student is not None:
+                self.notify_student_mentor(session, student)
             self.audit(session, user_id, "mentor_create", mentor_id=mentor.user_id, full_access=full_access)
             message = ("حساب با دسترسی کامل به کلاس‌های موجود ثبت شد." if full_access
                        else "حساب ثبت شد. کلاس‌ها و مجوزها را تعیین کنید.")

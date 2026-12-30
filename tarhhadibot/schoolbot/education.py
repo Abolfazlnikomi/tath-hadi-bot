@@ -124,7 +124,8 @@ class EducationMixin(EducationAdminMixin, EducationAttendanceMixin, EducationHom
             self.say(session, chat_id, "دریافت پیام خانواده متوقف شد.")
 
     def education_classes(self, session, chat_id, user_id, state, admin, page=0):
-        self.set_state(state)
+        if state is not None:
+            self.set_state(state)
         query = select(Classroom).order_by(Classroom.id)
         if not admin:
             record_mentor_entry(session, user_id)

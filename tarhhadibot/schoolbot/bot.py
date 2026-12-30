@@ -43,7 +43,8 @@ from .surveys import SurveyMixin
 REFRESH_BUTTON = "🔄 به‌روزرسانی بات"
 STUDENT_LOGIN_PHONES = {"student_login_father": "پدر", "student_login_mother": "مادر"}
 STUDENT_LOGIN_FIELDS = {"student_login_grade": ("پایهٔ تحصیلی", 40), "student_login_school": ("نام مدرسه", 200)}
-STUDENT_LOGIN_MODES = STUDENT_LOGIN_PHONES.keys() | STUDENT_LOGIN_FIELDS.keys()
+STUDENT_MENTOR_VERIFY = "student_login_mentor_verify"
+STUDENT_LOGIN_MODES = STUDENT_LOGIN_PHONES.keys() | STUDENT_LOGIN_FIELDS.keys() | {STUDENT_MENTOR_VERIFY}
 STUDENT_ALIASES = {"🪙 سکه‌های هادی": COINS_STUDENT_BUTTON, "🗓 مشاوره": CONSULTATION_BUTTON,
                    "🏫 کلاس‌های من": MY_CLASSES_BUTTON, "📋 حضور و غیاب من": ATTENDANCE_BUTTON}
 STUDENT_ID_PROMPT = "لطفاً کد ملی ۱۰ رقمی خود را ارسال کنید."
@@ -175,11 +176,16 @@ class Bot(OperationsMixin, MeetingsMixin, CoinsMixin, EducationMixin, MentorRegi
 
     def guardian_menu(self, session, user_id):
         rows = photo_rows(session, self.config.admin_id, user_id, False)
+        if enabled(session, "meetings") and enabled(session, "my_meetings"):
+            rows.append([{"text": MY_MEETINGS_BUTTON}])
         return {'keyboard': rows + [[{'text': '/family'}, {'text': REFRESH_BUTTON}]], 'resize_keyboard': True}
 
     def refresh_menu(self, session, chat_id, user_id, state, admin, attendance_staff):
         if admin:
             self.home(session, chat_id, True, user_id)
+        elif bound_student(session, user_id, chat_id) is not None and mentor_active(session, user_id):
+            self.home(session, chat_id, False, user_id)
+            self.education_classes(session, chat_id, user_id, state, False)
         elif attendance_staff:
             if mentor_active(session, user_id):
                 record_mentor_entry(session, user_id)
@@ -344,10 +350,13 @@ class Bot(OperationsMixin, MeetingsMixin, CoinsMixin, EducationMixin, MentorRegi
             if not any(key.startswith("forward_") for key in message):
                 self.settle(session, user_id, chat_id, message["successful_payment"])
             return
+        student_account = bound_student(session, user_id, chat_id) if not admin else None
+        if student_account is not None:
+            self.link_student_mentor(session, student_account)
         restricted_mentor = not admin and attendance_only(session, user_id)
         # Only unlinked accounts need the attendance-only router. Keep mentor
         # permissions restricted even when the same chat has a student panel.
-        attendance_staff = restricted_mentor and bound_student(session, user_id, chat_id) is None
+        attendance_staff = restricted_mentor and student_account is None
         if user_id == self.config.admin_id:
             setting = session.get(Setting, "admin_chat_id")
             if setting:
@@ -496,6 +505,9 @@ class Bot(OperationsMixin, MeetingsMixin, CoinsMixin, EducationMixin, MentorRegi
             ) else text
             self.meeting_reason(session, chat_id, user_id, state, reason)
             return
+        if student_account is not None and mentor_active(session, user_id) and state.data.get("mode") in (
+                *STUDENT_LOGIN_MODES, MENTOR_LOGIN_MODE):
+            self.set_state(state)
         if not admin and state.data.get("mode") == MENTOR_LOGIN_MODE:
             if text in ("/start", "/cancel", "لغو", "منوی اصلی"):
                 self.set_state(state)
@@ -533,22 +545,19 @@ class Bot(OperationsMixin, MeetingsMixin, CoinsMixin, EducationMixin, MentorRegi
             else:
                 self.consultation_family(session, chat_id, user_id, state, "cf:list:0")
             return
-        if text in (PARENT_BUTTON, "/family_meetings"):
+        if text in (PARENT_BUTTON, "/family_meetings", MY_MEETINGS_BUTTON, STUDENT_MEETING_BUTTON):
             if admin:
-                self.parent_meeting_admin(session, chat_id, user_id, state, "pm:list:0")
-            else:
-                self.parent_meeting_participant(session, chat_id, user_id, "pf:list:0")
-            return
-        if not admin and text in (MY_MEETINGS_BUTTON, STUDENT_MEETING_BUTTON):
+                if self.allow(session, chat_id, ["meetings"]):
+                    self.set_state(state)
+                    self.meeting_list(session, chat_id)
+                return
             if not self.allow(session, chat_id, ["meetings", "my_meetings"]):
                 return
+            guardian = session.get(GuardianAccount, user_id)
+            if text in (PARENT_BUTTON, "/family_meetings") and guardian is not None and guardian.chat_id is None:
+                self.education_guardian_command(session, chat_id, user_id, True)
             self.set_state(state)
-            if text == STUDENT_MEETING_BUTTON:
-                self.registered_participant(session, chat_id, user_id, "my:page:0")
-            else:
-                self.say(session, chat_id, "نوع جلسه را انتخاب کنید.", inline([
-                    [(PARENT_BUTTON, "pf:list:0"), (STUDENT_MEETING_BUTTON, "my:page:0")],
-                ]))
+            self.registered_participant(session, chat_id, user_id, "my:page:0")
             return
         if text in (MENTOR_MEETING_BUTTON, "/mentor_meetings"):
             if restricted_mentor:
@@ -580,6 +589,10 @@ class Bot(OperationsMixin, MeetingsMixin, CoinsMixin, EducationMixin, MentorRegi
             if text == "/start":
                 record_mentor_entry(session, user_id)
             self.set_state(state)
+            if text == "/start" and student_account is not None:
+                self.home(session, chat_id, False, user_id)
+                self.education_classes(session, chat_id, user_id, state, False)
+                return
             if restricted_mentor:
                 self.home(session, chat_id, False, user_id)
                 return
@@ -749,8 +762,11 @@ class Bot(OperationsMixin, MeetingsMixin, CoinsMixin, EducationMixin, MentorRegi
                  inline(rows + [[("لغو", "cancel")]]))
 
     def student_phone_prompt(self, session, chat_id, mode, error=None):
-        label = (f"شماره تماس فعال {STUDENT_LOGIN_PHONES[mode]}" if mode in STUDENT_LOGIN_PHONES
-                 else STUDENT_LOGIN_FIELDS[mode][0])
+        if mode == STUDENT_MENTOR_VERIFY:
+            label = "شماره تماس ثبت‌شده برای حساب مربی"
+        else:
+            label = (f"شماره تماس فعال {STUDENT_LOGIN_PHONES[mode]}" if mode in STUDENT_LOGIN_PHONES
+                     else STUDENT_LOGIN_FIELDS[mode][0])
         prompt = f"لطفاً {label} را ارسال کنید."
         self.say(session, chat_id, f"{error}\n{prompt}" if error else prompt, {"remove_keyboard": True})
 
@@ -770,10 +786,11 @@ class Bot(OperationsMixin, MeetingsMixin, CoinsMixin, EducationMixin, MentorRegi
             self.set_state(state, **{**pending, "mode": next_mode, field: phone})
             self.student_phone_prompt(session, chat_id, next_mode)
             return
-        label, limit = STUDENT_LOGIN_FIELDS[mode]
-        if not 1 <= len(text) <= limit or text.startswith("/") or text == "-" or len(text.splitlines()) != 1 or excel.INVALID_XLSX_TEXT.search(text):
-            self.student_phone_prompt(session, chat_id, mode, f"{label} را در یک خط، حداکثر {limit} نویسه بنویسید.")
-            return
+        if mode != STUDENT_MENTOR_VERIFY:
+            label, limit = STUDENT_LOGIN_FIELDS[mode]
+            if not 1 <= len(text) <= limit or text.startswith("/") or text == "-" or len(text.splitlines()) != 1 or excel.INVALID_XLSX_TEXT.search(text):
+                self.student_phone_prompt(session, chat_id, mode, f"{label} را در یک خط، حداکثر {limit} نویسه بنویسید.")
+                return
         if mode == "student_login_grade":
             self.set_state(state, **{**pending, "mode": "student_login_school", "grade": text})
             self.student_phone_prompt(session, chat_id, "student_login_school")
@@ -785,23 +802,39 @@ class Bot(OperationsMixin, MeetingsMixin, CoinsMixin, EducationMixin, MentorRegi
         existing = session.scalar(select(Student.id).where(
             (Student.bale_user_id == user_id) | (Student.chat_id == chat_id),
         ).limit(1))
-        self.set_state(state)
         if student is None:
+            self.set_state(state)
             self.say(session, chat_id, "اطلاعات دانش‌آموز یافت نشد؛ دوباره ورود را شروع کنید.")
             return
         if student.bale_user_id is not None or student.chat_id is not None or existing is not None:
+            self.set_state(state)
             self.say(session, chat_id, "این کد ملی یا حساب قبلاً متصل شده است؛ لطفاً با مدیریت تماس بگیرید.")
             return
+        registration = session.get(MentorRegistration, student.national_id, with_for_update=True)
+        if registration is not None and registration.user_id is None:
+            if mode != STUDENT_MENTOR_VERIFY:
+                self.set_state(state, **{**pending, "mode": STUDENT_MENTOR_VERIFY, "school": text})
+                self.student_phone_prompt(session, chat_id, STUDENT_MENTOR_VERIFY)
+                return
+            if self.allow_login_attempt(session, chat_id, user_id) is None:
+                return
+            if excel.normalize(text) != registration.phone:
+                self.student_phone_prompt(session, chat_id, STUDENT_MENTOR_VERIFY, "شماره تماس مطابقت ندارد.")
+                return
+        self.set_state(state)
         student.father_phone = pending["father_phone"]
         student.mother_phone = pending["mother_phone"]
-        student.grade, student.school = pending["grade"], text
+        student.grade, student.school = pending["grade"], pending.get("school", text)
         student.bale_user_id = user_id
         student.chat_id = chat_id
+        self.link_student_mentor(session, student)
         throttle = session.get(LoginThrottle, user_id)
         if throttle is not None:
             session.delete(throttle)
         self.audit(session, user_id, "student_login", student_id=student.id)
         self.say(session, chat_id, f"{student.full_name} عزیز، خوش آمدید.", self.menu(session, user_id=user_id))
+        if mentor_active(session, user_id):
+            self.education_classes(session, chat_id, user_id, state, False)
 
     def allow_login_attempt(self, session, chat_id, user_id):
         now = utcnow()
