@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import datetime, time, timezone
 from hashlib import sha256
 from io import BytesIO
 import json
@@ -375,10 +375,10 @@ def parse(content, kind, classroom_id, max_rows=10000, *, coin_categories=(), ed
                     key = record["national_id"]
                 elif kind == "meeting_slots":
                     name, code, day, hour = values
-                    if not day and not hour:
-                        continue
                     if not day or not hour:
-                        raise ExcelError("تاریخ و ساعت را هر دو وارد کنید.")
+                        continue
+                    if isinstance(cells[3].value, time) and not (cells[3].value.second or cells[3].value.microsecond):
+                        hour = cells[3].value.strftime("%H:%M")
                     if type(cells[1].value) is int and code.isdigit():
                         code = code.zfill(10)
                     key = national_id(code)
@@ -400,6 +400,8 @@ def parse(content, kind, classroom_id, max_rows=10000, *, coin_categories=(), ed
             except (ExcelError, ValueError) as error:
                 raise ExcelError(f"ردیف {index}: {error}") from error
         if not records:
+            if kind == "meeting_slots":
+                raise ExcelError("برای هیچ دانش‌آموزی هر دو ستون تاریخ و ساعت تکمیل نشده است؛ نوبتی ثبت نشد.")
             if kind == "student_removal":
                 raise ExcelError("هیچ دانش‌آموزی با وضعیت «حذف» انتخاب نشده است.")
             if kind == "discounts":

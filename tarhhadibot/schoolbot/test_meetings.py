@@ -1,6 +1,6 @@
 import base64
 import unittest
-from datetime import timedelta
+from datetime import time, timedelta
 from io import BytesIO
 
 import jdatetime
@@ -270,6 +270,94 @@ class MeetingTests(unittest.TestCase):
         self.assertIn(REFRESH_BUTTON, buttons(101))
         self.assertNotIn("📅 جلسات من", buttons(101))
         self.assertNotIn("👥 مدیریت ادمین‌ها", buttons(101))
+
+    def test_excel_skips_incomplete_rows_and_previews_both_groups(self):
+        admin = self.runner.config.admin_id
+        with self.runner.sessions.begin() as session:
+            for name, code in (("بدون تاریخ", "0012345680"), ("بدون نوبت", "0012345681")):
+                student = Student(national_id=code, full_name=name, phone="09123456789")
+                session.add(student)
+                session.flush()
+                session.add(Enrollment(classroom_id=self.room_id, student_id=student.id))
+        self.send(admin, callback=f"mt:choose:{self.room_id}")
+        self.send(admin, "جلسه خانواده")
+        self.send(admin, "سالن")
+        self.send(admin, callback="mt:audience:e")
+        content = base64.b64decode(self.last(admin, "sendDocument")["_file"]["content"])
+        day = local_time(utcnow() + timedelta(days=5)).split()[0]
+        with BytesIO() as edited:
+            book = load_workbook(BytesIO(content))
+            sheet = book["داده‌ها"]
+            for row in sheet.iter_rows(min_row=2):
+                if row[1].value == "0012345678":
+                    row[2].value, row[3].value = day, time(9, 30)
+                if row[1].value == "0012345679":
+                    row[2].value = day
+                if row[1].value == "0012345680":
+                    row[3].value = "۱۱:۰۰"
+            book.save(edited)
+            book.close()
+            self.api.content = edited.getvalue()
+        self.send(admin, document={"file_id": "fake"})
+        preview = self.last(admin)
+        selected, skipped = preview["text"].split("برای این افراد نوبت ثبت نمی‌شود")
+        self.assertIn("0012345678", selected)
+        self.assertIn("09:30", selected)
+        for name in ("0012345679", "بدون تاریخ", "بدون نوبت"):
+            self.assertIn(name, skipped)
+        with self.runner.sessions() as session:
+            self.assertIsNone(session.scalar(select(Meeting)))
+        self.send(admin, callback=preview["reply_markup"]["inline_keyboard"][0][0]["callback_data"])
+        with self.runner.sessions() as session:
+            invite = session.scalars(select(MeetingInvite)).one()
+            self.assertEqual(invite.student_id, self.student_ids[0])
+
+    def test_excel_without_complete_slots_keeps_upload_open(self):
+        admin = self.runner.config.admin_id
+        self.send(admin, callback=f"mt:choose:{self.room_id}")
+        self.send(admin, "جلسه")
+        self.send(admin, "سالن")
+        self.send(admin, callback="mt:audience:e")
+        self.api.content = excel.workbook("meeting_slots", [("0012345678", "0012345678", "", "10:00")], self.room_id)
+        self.send(admin, document={"file_id": "fake"})
+        self.assertIn("برای هیچ دانش‌آموزی هر دو ستون تاریخ و ساعت تکمیل نشده", self.last(admin)["text"])
+        with self.runner.sessions() as session:
+            self.assertIsNone(session.scalar(select(Meeting)))
+            self.assertEqual(session.get(Conversation, admin).data["mode"], "meeting_upload")
+
+    def test_manual_slots_can_be_edited_and_saved_without_excel(self):
+        admin = self.runner.config.admin_id
+        with self.runner.sessions.begin() as session:
+            session.add(Setting(key="feature:excel", value="0"))
+        self.send(admin, callback=f"mt:choose:{self.room_id}")
+        self.send(admin, "جلسه")
+        self.send(admin, "سالن")
+        self.assertIn("ثبت دستی", self.last(admin)["reply_markup"]["inline_keyboard"][0][0]["text"])
+        self.send(admin, callback="mt:audience:d")
+        first, second = (f"mt:person:{student_id}" for student_id in self.student_ids)
+        self.send(admin, callback=first)
+        self.send(admin, "نامعتبر")
+        self.assertIn("معتبر نیست", self.last(admin)["text"])
+        day = local_time(utcnow() + timedelta(days=5)).split()[0]
+        self.send(admin, f"{day} 9:00")
+        self.send(admin, callback=second)
+        self.send(admin, f"{day} 10:00")
+        self.send(admin, callback="mt:preview:0")
+        preview = self.last(admin)
+        self.send(admin, callback=preview["reply_markup"]["inline_keyboard"][1][0]["callback_data"])
+        self.send(admin, callback=second)
+        self.send(admin, callback=f"mt:drop:{self.student_ids[1]}")
+        self.send(admin, callback=first)
+        self.send(admin, f"{day} 11:30")
+        self.send(admin, callback="mt:preview:0")
+        preview = self.last(admin)
+        self.assertIn("11:30", preview["text"])
+        self.assertIn("0012345679", preview["text"].split("برای این افراد نوبت ثبت نمی‌شود")[1])
+        self.send(admin, callback=preview["reply_markup"]["inline_keyboard"][0][0]["callback_data"])
+        with self.runner.sessions() as session:
+            invite = session.scalars(select(MeetingInvite)).one()
+            self.assertEqual(invite.student_id, self.student_ids[0])
+            self.assertEqual(local_time(invite.meeting.starts_at), f"{day} 11:30")
 
     def test_unified_excel_slots_and_permanent_delete(self):
         admin = self.runner.config.admin_id

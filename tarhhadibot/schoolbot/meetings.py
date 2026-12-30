@@ -30,7 +30,7 @@ def utc(value):
 
 
 def parse_start(text):
-    match = re.fullmatch(r"([0-9]{4})/([0-9]{2})/([0-9]{2})\s+([0-9]{2}):([0-9]{2})",
+    match = re.fullmatch(r"([0-9]{4})/([0-9]{1,2})/([0-9]{1,2})\s+([0-9]{1,2}):([0-9]{2})",
                          excel.normalize(text))
     if not match:
         raise ValueError
@@ -342,20 +342,65 @@ class MeetingsMixin:
         invite.response, invite.response_reason, invite.responded_at = "no", text, utcnow()
         self.say(session, chat_id, "✅ پاسخ و علت عدم حضور ثبت شد.")
 
-    def meeting_preview(self, session, chat_id, state, audience, codes=None, slots=None):
+    def meeting_preview(self, session, chat_id, state, audience, slots=None):
+        from .parent_meetings import local_time
+
         draft = state.data["draft"]
+        codes = list(slots) if slots is not None else None
         roster = self.meeting_roster(session, draft["classroom_id"], codes)
         nonce = secrets.token_hex(8)
-        self.set_state(state, mode="meeting_confirm", draft=draft, audience=audience, codes=codes, nonce=nonce, slots=slots)
+        page = state.data.get("manual_page", 0)
+        self.set_state(state, mode="meeting_confirm", draft=draft, audience=audience, codes=codes, nonce=nonce, slots=slots,
+                       manual_page=page)
+        rows = [[("تأیید و ارسال", f"mt:save:{nonce}"), ("لغو", "cancel")]]
         if slots is None:
             proposed = Meeting(classroom=session.get(Classroom, draft["classroom_id"]), topic=draft["topic"],
                                location=draft["location"], starts_at=datetime.fromisoformat(draft["starts_at"]))
             heading = describe(proposed)
         else:
             heading = f"موضوع: {draft['topic']}\nمکان: {draft['location']}\nتعداد زمان‌های جداگانه: {len(set(slots.values()))}"
+            included = "\n".join(f"• {student.full_name} — {local_time(datetime.fromisoformat(slots[student.national_id]))}"
+                                 for student in roster)
+            skipped = [student.full_name for student in members(session, draft["classroom_id"])
+                       if student.national_id not in slots]
+            heading += f"\n\nبرای این افراد نوبت ثبت می‌شود ({len(roster)} نفر):\n{included}"
+            heading += f"\n\nبرای این افراد نوبت ثبت نمی‌شود ({len(skipped)} نفر):\n" + (
+                "\n".join(f"• {name}" for name in skipped) if skipped else "هیچ‌کس")
+            if audience == "manual":
+                rows.append([("بازگشت به فهرست و ویرایش نوبت‌ها", f"mt:manual:{page}")])
         linked = sum(student.chat_id is not None and student.bale_user_id is not None for student in roster)
         self.say(session, chat_id, f"{heading}\n\nدعوت‌شده: {len(roster)} نفر | دانش‌آموز متصل به بله: {linked} نفر",
-                 keyboard([[("تأیید و ارسال", f"mt:save:{nonce}"), ("لغو", "cancel")]]))
+                 keyboard(rows))
+
+    def meeting_manual_list(self, session, chat_id, state, page, slots=None):
+        from .parent_meetings import local_time
+
+        draft = state.data["draft"]
+        roster = self.meeting_roster(session, draft["classroom_id"], None)
+        if slots is None:
+            slots = state.data.get("slots") or {}
+        slots = {student.national_id: slots[student.national_id] for student in roster if student.national_id in slots}
+        page = min(page, (len(roster) - 1) // PAGE_SIZE)
+        self.set_state(state, mode="meeting_manual", draft=draft, slots=slots, manual_page=page)
+        rows = []
+        for student in roster[page * PAGE_SIZE:(page + 1) * PAGE_SIZE]:
+            start = slots.get(student.national_id)
+            label = student.full_name[:40]
+            if start:
+                label = f"✅ {label} | {local_time(datetime.fromisoformat(start))}"
+            rows.append([(label, f"mt:person:{student.id}")])
+        nav = []
+        if page:
+            nav.append(("قبلی", f"mt:manual:{page - 1}"))
+        if len(roster) > (page + 1) * PAGE_SIZE:
+            nav.append(("بعدی", f"mt:manual:{page + 1}"))
+        if nav:
+            rows.append(nav)
+        if slots:
+            rows.append([("پیش‌نمایش و تأیید", "mt:preview:0")])
+        rows.append([("لغو", "cancel")])
+        self.say(session, chat_id, f"ثبت دستی نوبت | {len(slots)} نفر زمان‌بندی شده‌اند.\n"
+                 "روی اسم دانش‌آموز بزنید تا تاریخ و ساعت نوبتش را وارد یا ویرایش کنید.", keyboard(rows))
 
     @staticmethod
     def meeting_roster(session, classroom_id, codes):
@@ -377,9 +422,9 @@ class MeetingsMixin:
         if not match:
             return
         action, value = match.groups()
-        if action in ("list", "classes", "choose", "view", "export", "edit", "delete", "purge") and not value.isdigit():
+        if action in ("list", "classes", "choose", "view", "export", "edit", "delete", "purge", "manual", "person") and not value.isdigit():
             return
-        if action in ("list", "classes") and len(value) > 9:
+        if action in ("list", "classes", "manual") and len(value) > 9:
             return
         mode = state.data.get("mode")
         if action == "list":
@@ -403,24 +448,54 @@ class MeetingsMixin:
                 return
             self.set_state(state, mode="meeting_topic", draft={"classroom_id": int(value)})
             self.say(session, chat_id, "موضوع جلسه را بفرستید (حداکثر ۲۰۰ نویسه).")
-        elif action == "audience" and ((mode == "meeting_audience" and value in ("a", "e"))
-                                       or (mode == "meeting_time" and value == "e")):
+        elif action == "audience" and ((mode == "meeting_audience" and value == "a")
+                                       or (mode in ("meeting_audience", "meeting_time") and value in ("e", "d"))):
             draft = state.data["draft"]
             try:
                 if value == "a":
                     self.meeting_preview(session, chat_id, state, "class")
+                elif value == "d":
+                    self.meeting_manual_list(session, chat_id, state, 0, {})
                 elif self.allow(session, chat_id, ["excel"]):
                     roster = self.meeting_roster(session, draft["classroom_id"], None)
                     rows = [(excel.INVALID_XLSX_TEXT.sub("", student.full_name), student.national_id, None, None) for student in roster]
                     self.meeting_document(session, chat_id, excel.workbook("meeting_slots", rows, classroom_id=draft["classroom_id"]),
-                                          "meeting-invite-template.xlsx", "تاریخ شمسی و ساعت تهران را جلوی افراد منتخب بنویسید (مثال: ۱۴۰۵/۱۰/۱۵ و ۱۷:۳۰). برای افراد دیگر هر دو ستون را خالی بگذارید. نام و کد ملی را تغییر ندهید.")
+                                          "meeting-invite-template.xlsx", "تاریخ شمسی و ساعت تهران را جلوی افراد منتخب بنویسید (مثال: ۱۴۰۵/۱۰/۱۵ و ۱۷:۳۰). ردیف‌های بدون تاریخ یا ساعت ثبت نمی‌شوند. نام و کد ملی را تغییر ندهید.")
                     self.set_state(state, mode="meeting_upload", draft=draft)
             except ValueError as error:
                 self.say(session, chat_id, str(error))
+        elif action in ("manual", "person", "drop", "preview") and (mode in ("meeting_manual", "meeting_manual_time")
+                or (mode == "meeting_confirm" and state.data.get("audience") == "manual")):
+            from .parent_meetings import time_prompt
+
+            pending = state.data
+            page, slots, draft = pending["manual_page"], pending["slots"], pending["draft"]
+            try:
+                if action == "manual":
+                    self.meeting_manual_list(session, chat_id, state, int(value))
+                elif action == "person" and mode == "meeting_manual":
+                    roster = self.meeting_roster(session, draft["classroom_id"], None)
+                    student = next((item for item in roster if item.id == int(value)), None)
+                    if student is None:
+                        raise ValueError("دانش‌آموز عضو فعال این کلاس نیست.")
+                    rows = [[("بازگشت به فهرست", f"mt:manual:{page}")]]
+                    if student.national_id in slots:
+                        rows.append([("حذف نوبت از پیش‌نویس", f"mt:drop:{student.id}")])
+                    self.set_state(state, **{**pending, "mode": "meeting_manual_time", "student_id": student.id})
+                    self.say(session, chat_id, f"زمان نوبت «{student.full_name}» را بفرستید.\n" + time_prompt(), keyboard(rows))
+                elif action == "drop" and mode == "meeting_manual_time" and value == str(pending["student_id"]):
+                    student = session.get(Student, pending["student_id"])
+                    if student is not None:
+                        slots = {code: start for code, start in slots.items() if code != student.national_id}
+                    self.meeting_manual_list(session, chat_id, state, page, slots)
+                elif action == "preview" and mode == "meeting_manual" and value == "0" and slots:
+                    self.meeting_preview(session, chat_id, state, "manual", slots)
+            except ValueError as error:
+                self.say(session, chat_id, str(error), keyboard([[("تازه‌کردن فهرست", f"mt:manual:{page}")]]))
         elif action == "save" and mode == "meeting_confirm" and value == state.data["nonce"]:
             draft, codes = state.data["draft"], state.data["codes"]
             slots = state.data.get("slots")
-            if codes is not None and not self.allow(session, chat_id, ["excel"]):
+            if state.data["audience"] == "excel" and not self.allow(session, chat_id, ["excel"]):
                 return
             now = utcnow()
             times = set(slots.values()) if slots else {draft["starts_at"]}
@@ -551,8 +626,10 @@ class MeetingsMixin:
                 self.set_state(state, mode="meeting_time", draft=draft)
                 from .parent_meetings import time_prompt
 
-                rows = [[("تعیین نوبت هر نفر با اکسل", "mt:audience:e")]] if enabled(session, "excel") else []
-                self.say(session, chat_id, time_prompt(), keyboard(rows) if rows else None)
+                rows = [[("ثبت دستی نوبت دانش‌آموزان", "mt:audience:d")]]
+                if enabled(session, "excel"):
+                    rows.append([("تعیین نوبت هر نفر با اکسل", "mt:audience:e")])
+                self.say(session, chat_id, "برای یک زمان مشترکِ کل کلاس، تاریخ و ساعت را بفرستید.\n" + time_prompt(), keyboard(rows))
         elif mode == "meeting_time":
             try:
                 start = parse_start(text)
@@ -565,10 +642,30 @@ class MeetingsMixin:
                 return
             draft["starts_at"] = start.isoformat()
             self.set_state(state, mode="meeting_audience", draft=draft)
-            rows = [[("کل کلاس", "mt:audience:a")]]
+            rows = [[("کل کلاس", "mt:audience:a")], [("ثبت دستی نوبت دانش‌آموزان", "mt:audience:d")]]
             if enabled(session, "excel"):
                 rows.append([("انتخاب افراد با اکسل", "mt:audience:e")])
             self.say(session, chat_id, "دعوت‌شدگان را مشخص کنید.", keyboard(rows))
+        elif mode == "meeting_manual_time":
+            from .parent_meetings import time_prompt
+
+            try:
+                start = parse_start(text)
+                if start <= utcnow():
+                    raise ValueError
+            except (ValueError, OverflowError):
+                self.say(session, chat_id, "تاریخ یا ساعت معتبر نیست.\n" + time_prompt())
+                return
+            pending = state.data
+            try:
+                roster = self.meeting_roster(session, draft["classroom_id"], None)
+                student = next((item for item in roster if item.id == pending["student_id"]), None)
+                if student is None:
+                    raise ValueError("دانش‌آموز دیگر عضو فعال این کلاس نیست؛ به فهرست برگردید.")
+                slots = {**pending["slots"], student.national_id: start.isoformat()}
+                self.meeting_manual_list(session, chat_id, state, pending["manual_page"], slots)
+            except ValueError as error:
+                self.say(session, chat_id, str(error))
         elif mode == "meeting_upload":
             document = message.get("document")
             if not document:
@@ -592,7 +689,7 @@ class MeetingsMixin:
                     except (ValueError, OverflowError) as error:
                         raise ValueError(f"ردیف {row['row']}: تاریخ شمسی و ساعت آینده را وارد کنید.") from error
                     slots[code] = start.isoformat()
-                self.meeting_preview(session, chat_id, state, "excel", list(slots), slots)
+                self.meeting_preview(session, chat_id, state, "excel", slots)
             except BaleError as error:
                 if error.code not in (400, 403, 404):
                     raise
