@@ -15,13 +15,12 @@ from sqlalchemy import (
     ForeignKey,
     select,
 )
-from .models import Base, Student, Classroom, Setting, Enrollment, utcnow
+from .models import Base, Student, Classroom, Enrollment, utcnow
 from .education_models import GuardianAccount, GuardianLink, MentorClass
 from .education_access import (
     bound_student,
     class_students,
     class_access,
-    family_recipients,
     mentor_active,
     attendance_only,
 )
@@ -257,22 +256,6 @@ def _route(bot, s, c, u, state, admin, key, msg):
         if start + 10 < len(items):
             btn("بعدی ▶️", **{**d, "page": i + 1})
         return items[start : start + 10]
-
-    def notify(chat):
-        if chat:
-            bot.queue(
-                s,
-                "sendMessage",
-                {
-                    "chat_id": chat,
-                    "text": "📸 عکس جدید ثبت شد. برای مشاهده، موضوع را باز کنید.",
-                    "reply_markup": {
-                        "inline_keyboard": [
-                            [{"text": "مشاهده موضوع", "callback_data": f"px:topic:{tid}"}]
-                        ]
-                    },
-                },
-            )
 
     try:
         check(photo_menu(s, u, admin))
@@ -625,7 +608,9 @@ def _route(bot, s, c, u, state, admin, key, msg):
         if op == "detail":
             if can_send and (single or (admin and enabled(s, "photos_group"))):
                 btn(
-                    "📤 ثبت عکس" + (" برای مدیریت" if not admin else " در آرشیو"),
+                    '📤 ارسال عکس برای طرح هادی' if role == 'family' else (
+                        '📤 ثبت عکس در آرشیو' if admin else '📤 ثبت عکس برای مدیریت'
+                    ),
                     "upload",
                     **group,
                 )
@@ -667,17 +652,13 @@ def _route(bot, s, c, u, state, admin, key, msg):
                 store(sid, ref, kind, len(data), (msg.get("caption") or "")[:750])
                 for sid in selected
             )
-            if count and not admin:
-                setting = s.get(Setting, "admin_chat_id")
-                notify(int(setting.value) if setting else owner)
             bot.audit(s, u, "photo_upload", topic=tid, count=count)
             if admin and count and single:
                 s.flush()
-                btn('🖼 مشاهده و انتشار عکس ثبت‌شده', 'view', **group, pid=pics[-1].id)
+                btn('🖼 مشاهده و انتشار عکس', 'view', **group, pid=pics[-1].id)
             btn("➕ عکس دیگر", "upload", **group)
-            return show(
-                f"ثبت خصوصی برای {title}: {count} • تکراری: {len(selected)-count}"
-            )
+            duplicates = len(selected) - count
+            return show(f'{t.name} | {title}' + (f'\nتکراری: {duplicates}' if duplicates else ''))
         if op in ("view", "download"):
             p = subset[0]
             x = byid[p.student]
@@ -688,7 +669,7 @@ def _route(bot, s, c, u, state, admin, key, msg):
                     {
                         "chat_id": c,
                         p.kind: p.ref,
-                        "caption": f"{x.full_name[:90]} | {t.name}\n{p.caption}",
+                        "caption": ("تقدیم به شما" if role == 'family' else f"{x.full_name[:90]} | {t.name}") + (f"\n{p.caption}" if p.caption else ""),
                         "_photo_guard": [u, role, p.id, p.ref],
                     },
                 )
@@ -700,6 +681,7 @@ def _route(bot, s, c, u, state, admin, key, msg):
                     "sendDocument",
                     {
                         "chat_id": c,
+                        **({'caption': 'تقدیم به شما'} if role == 'family' else {}),
                         "_file": attachment(
                             f"{clean(x.full_name)}-{x.id}-{p.id}.{ext}",
                             data,
@@ -769,25 +751,17 @@ def _route(bot, s, c, u, state, admin, key, msg):
                         )[:1000]
                     )
                 check(snapshot == d["snapshot"])
-                chats = set()
                 for p in batch:
                     if action == "delete":
                         s.delete(p)
                     elif action in ("publish", "hide"):
                         p.public = action == "publish"
-                        if p.public:
-                            chats.add(byid[p.student].chat_id)
-                            chats.update(
-                                chat for _, chat in family_recipients(s, r, p.student)
-                            )
                     else:
                         p.shared = action == "share"
-                for chat in chats:
-                    notify(chat)
                 bot.audit(s, u, "photo_" + action, topic=tid, room=r, count=len(batch))
                 back()
                 return show(
-                    f"انجام شد: {len(batch)} عکس • اعلان در صف: {len(chats-{None})}"
+                    f"انجام شد: {len(batch)} عکس"
                 )
             if op == "detail":
                 btn("📦 دانلود ZIP", "export", **group)
@@ -802,7 +776,9 @@ def _route(bot, s, c, u, state, admin, key, msg):
                     )
         back()
         if role == 'family':
-            hint = 'برای دیدن عکس روی آن بزنید.' if op == 'detail' else 'درخواست دریافت عکس ثبت شد.'
+            if op != 'detail':
+                return show(f'{t.name} | {title}')
+            hint = 'برای دیدن عکس روی آن بزنید.'
             return show(f'{t.name} | {title}\n' + (hint if subset else 'هنوز عکسی برای شما منتشر نشده است.'))
         return show(
             f"{t.name} | {title}\n{len(subset)} عکس • ✅ منتشر شده برای دانش‌آموز و خانواده | 🔒 خصوصی"
