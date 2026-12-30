@@ -1,9 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <project version="4">
   <component name="ChangeListManager">
-    <list default="true" id="df18c4f6-24ab-44b1-ad50-7a1ea56a0574" name="Changes" comment="">
-      <change beforePath="$PROJECT_DIR$/tarhhadibot/schoolbot/photos.py" beforeDir="false" afterPath="$PROJECT_DIR$/tarhhadibot/schoolbot/photos.py" afterDir="false" />
-    </list>
+    <list default="true" id="df18c4f6-24ab-44b1-ad50-7a1ea56a0574" name="Changes" comment="" />
     <option name="SHOW_DIALOG" value="false" />
     <option name="HIGHLIGHT_CONFLICTS" value="true" />
     <option name="HIGHLIGHT_NON_ACTIVE_CHANGELIST" value="false" />
@@ -69,7 +67,7 @@
       <workItem from="1798548759298" duration="74000" />
       <workItem from="1798553860775" duration="727000" />
       <workItem from="1798569809339" duration="638000" />
-      <workItem from="1798614703126" duration="1373000" />
+      <workItem from="1798614703126" duration="1935000" />
     </task>
     <servers />
   </component>

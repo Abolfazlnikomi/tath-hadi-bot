@@ -1,6 +1,7 @@
 """Private photo archive. Only the manager can publish an association."""
 
-from secrets import token_hex
+from hashlib import sha256
+from json import dumps
 from zipfile import BadZipFile
 from PIL.Image import DecompressionBombError
 from .api import BaleError
@@ -39,6 +40,15 @@ from .photo_files import (
 )
 
 PHOTO = "📸 عکس من"
+
+
+class PhotoPanel(Base):
+    __tablename__ = 'photo_panels'
+    key = Column(Text, primary_key=True)
+    viewer = Column(BigInteger, nullable=False)
+    chat = Column(BigInteger, nullable=False)
+    admin = Column(Boolean, nullable=False)
+    actions = Column(JSON, nullable=False)
 
 
 class Topic(Base):
@@ -225,18 +235,39 @@ def _route(bot, s, c, u, state, admin, key, msg):
     owner = bot.config.admin_id
     actions = {}
     buttons = []
-    nonce = token_hex(6)
+    navigation = []
 
     def btn(title, op, **kw):
         k = str(len(actions))
         actions[k] = dict(op=op, **kw)
-        buttons.append([{"text": title[:60], "callback_data": f"px:{nonce}:{k}"}])
+        row = [{"text": title[:60], "callback_data": k}]
+        (navigation if title in ('◀️ قبلی', 'بعدی ▶️') else buttons).append(row)
 
     def show(text, prompt=None):
+        # Identical screens share a record; never persist file references from confirmations.
+        saved = {}
+        for idx, action in actions.items():
+            item = action.copy()
+            if item['op'] == 'execute':
+                item.pop('snapshot', None)
+                item['op'] = 'preview'
+            elif item['op'] in ('removed', 'cleared'):
+                item.pop('ids', None)
+                item['op'] = 'remove' if item['op'] == 'removed' else 'clear'
+            saved[idx] = item
+        nonce = sha256(dumps([u, c, admin, actions], sort_keys=True).encode()).hexdigest()[:32]
+        if saved and not s.get(PhotoPanel, nonce):
+            s.add(PhotoPanel(key=nonce, viewer=u, chat=c, admin=admin, actions=saved))
+        for row in buttons + navigation:
+            row[0]['callback_data'] = f"px:{nonce}:{row[0]['callback_data']}"
+        if admin:
+            buttons[:] = [sum(buttons[i:i+2], []) for i in range(0, len(buttons), 2)]
         if key != "home" or prompt:
             buttons.append(
                 [{"text": "📸 بازگشت به موضوعات", "callback_data": "px:home"}]
             )
+        if navigation:
+            buttons.append(sum(navigation, []))
         bot.set_state(
             state,
             mode="px",
@@ -262,17 +293,19 @@ def _route(bot, s, c, u, state, admin, key, msg):
         d = {"op": "home"}
         direct = key.startswith(('label:', 'topic:'))
         if key != 'home' and not direct:
-            check(
-                prev.get("mode") == "px"
-                and prev.get("admin") == admin
-                and prev.get("chat") == c
-            )
+            same = (prev.get('mode') == 'px' and prev.get('admin') == admin
+                    and prev.get('chat') == c)
             if msg is not None:
-                d = prev.get("prompt")
+                check(same)
+                d = prev.get('prompt')
             else:
-                prefix, _, idx = key.partition(":")
-                check(prefix == prev.get("nonce"))
-                d = prev["buttons"].get(idx)
+                prefix, _, idx = key.partition(':')
+                if same and prefix == prev.get('nonce'):
+                    d = prev['buttons'].get(idx)
+                else:
+                    panel = s.get(PhotoPanel, prefix)
+                    check(panel and panel.viewer == u and panel.chat == c and panel.admin == admin)
+                    d = panel.actions.get(idx)
             if not d:
                 if msg is not None and not msg.get("photo") and not msg.get("document"):
                     bot.set_state(state)
@@ -785,8 +818,6 @@ def _route(bot, s, c, u, state, admin, key, msg):
         )
     except Invalid:
         bot.set_state(state)
-        bot.say(
-            s,
-            c,
-            "این انتخاب دیگر معتبر نیست یا دسترسی فعال نیست. دوباره /photos را بزنید.",
-        )
+        if key != 'home' and photo_menu(s, u, admin):
+            return _route(bot, s, c, u, state, admin, 'home', None)
+        bot.say(s, c, 'دسترسی به بخش عکس فعال نیست.')

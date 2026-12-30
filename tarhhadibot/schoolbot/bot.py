@@ -106,6 +106,9 @@ class Bot(OperationsMixin, MeetingsMixin, CoinsMixin, EducationMixin, MentorRegi
         self.api = api
 
     def queue(self, session, method, payload):
+        markup = payload.get('reply_markup') or {}
+        if 'keyboard' in markup or 'remove_keyboard' in markup:
+            session.info.setdefault('sent_menus', {})[payload.get('chat_id')] = markup
         session.add(Outbox(method=method, payload=payload))
 
     def say(self, session, chat_id, text, markup=None):
@@ -155,6 +158,9 @@ class Bot(OperationsMixin, MeetingsMixin, CoinsMixin, EducationMixin, MentorRegi
                 if button["text"] == "🎁 تخفیف‌های من":
                     button["text"] = records_button(session)
         markup['keyboard'][:0] = photo_rows(session, self.config.admin_id, user_id, admin)
+        if admin:
+            keys = [item for row in markup['keyboard'] for item in row]
+            markup['keyboard'] = [keys[i:i+2] for i in range(0, len(keys), 2)]
         if not markup["keyboard"]:
             return {"remove_keyboard": True}
         return markup
@@ -166,6 +172,10 @@ class Bot(OperationsMixin, MeetingsMixin, CoinsMixin, EducationMixin, MentorRegi
         if not restricted and enabled(session, "meetings"):
             row.append({"text": MENTOR_MEETING_BUTTON})
         return {"keyboard": topics + [row, [{"text": REFRESH_BUTTON}, {"text": "لغو"}]], "resize_keyboard": True}
+
+    def guardian_menu(self, session, user_id):
+        rows = photo_rows(session, self.config.admin_id, user_id, False)
+        return {'keyboard': rows + [[{'text': '/family'}, {'text': REFRESH_BUTTON}]], 'resize_keyboard': True}
 
     def refresh_menu(self, session, chat_id, user_id, state, admin, attendance_staff):
         if admin:
@@ -186,6 +196,8 @@ class Bot(OperationsMixin, MeetingsMixin, CoinsMixin, EducationMixin, MentorRegi
         elif mentor_active(session, user_id):
             record_mentor_entry(session, user_id)
             self.say(session, chat_id, "برای مشاهده کلاس‌ها، پنل خودتان را باز کنید.", self.mentor_menu(session, user_id))
+        elif (guardian := session.get(GuardianAccount, user_id)) and guardian.chat_id == chat_id:
+            self.say(session, chat_id, 'منوی خانواده', self.guardian_menu(session, user_id))
         else:
             self.say(session, chat_id, STUDENT_ID_PROMPT, {"remove_keyboard": True})
 
@@ -263,6 +275,54 @@ class Bot(OperationsMixin, MeetingsMixin, CoinsMixin, EducationMixin, MentorRegi
         ]))
 
     def handle(self, session, update):
+        from hashlib import sha256
+        from json import dumps
+        if session.info.get('handling_menu'):
+            return self._handle(session, update)
+        session.info['handling_menu'] = True
+        session.info['sent_menus'] = {}
+        try:
+            result = self._handle(session, update)
+            cb = update.get('callback_query')
+            src = cb if isinstance(cb, dict) else update
+            msg = src.get('message')
+            if not isinstance(msg, dict) or 'successful_payment' in msg:
+                return result
+            sender = (src if cb else msg).get('from')
+            chat = msg.get('chat')
+            if not isinstance(sender, dict) or not isinstance(chat, dict) or chat.get('type') != 'private':
+                return result
+            u, c = sender.get('id'), chat.get('id')
+            if type(u) is not int or type(c) is not int:
+                return result
+            admin = is_admin(session, u, self.config.admin_id)
+            sent = session.info['sent_menus'].get(c)
+            if sent and (sent.get('remove_keyboard') or any(b.get('request_contact') for row in sent.get('keyboard', []) for b in row)):
+                return result
+            if admin or bound_student(session, u, c) is not None:
+                menu = self.menu(session, admin, u)
+            elif mentor_active(session, u):
+                menu = self.mentor_menu(session, u)
+            elif (guardian := session.get(GuardianAccount, u)) and guardian.chat_id == c:
+                menu = self.guardian_menu(session, u)
+            else:
+                return result
+            key = f'menu_digest:{u}:{c}'
+            digest = sha256(dumps(menu, sort_keys=True).encode()).hexdigest()
+            last = session.get(Setting, key)
+            if sent is not None and sent != menu:
+                if last:
+                    last.value = ''
+            elif not last or last.value != digest:
+                if not sent:
+                    self.say(session, c, 'منوی اصلی', menu)
+                save_setting(session, key, digest)
+            return result
+        finally:
+            session.info.pop('handling_menu', None)
+            session.info.pop('sent_menus', None)
+
+    def _handle(self, session, update):
         if "pre_checkout_query" in update:
             self.checkout(session, update["pre_checkout_query"])
             return

@@ -13,7 +13,7 @@ from .models import Base, Setting
 
 
 SUFFIX = ".schoolbackup.age"
-EXCLUDED = {"inbox", "outbox", "conversations"}
+EXCLUDED = {"inbox", "outbox", "conversations", "photo_panels"}
 PROTECTED_KEYS = ("admin:", "admin_chat:", "backup_confirmed:", "backup_reminded:", "wallet:")
 MAX_PLAINTEXT = 32 * 1024 * 1024
 
