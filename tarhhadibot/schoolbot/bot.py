@@ -96,7 +96,7 @@ def reply(admin=False):
             "resize_keyboard": True}
 
 
-from .photos import PHOTO, photo_menu, photo_route
+from .photos import PHOTO, photo_rows, photo_route
 
 
 class Bot(OperationsMixin, MeetingsMixin, CoinsMixin, EducationMixin, MentorRegistrationMixin, ParentMeetingsMixin, SmartRemindersMixin,
@@ -138,11 +138,8 @@ class Bot(OperationsMixin, MeetingsMixin, CoinsMixin, EducationMixin, MentorRegi
 
     def menu(self, session, admin=False, user_id=None):
         markup = reply(admin)
-        if photo_menu(session, user_id, admin):
-            markup['keyboard'].append([{'text': PHOTO}])
-
         if not admin and user_id is not None and mentor_active(session, user_id):
-            markup["keyboard"].extend(self.mentor_menu(session, user_id)["keyboard"][:1])
+            markup["keyboard"].extend(self.mentor_menu(session, user_id, False)["keyboard"][:1])
         elif not admin and delegated_classes(session, user_id):
             markup["keyboard"].append([{"text": MENTOR_PANEL}])
         markup["keyboard"] = [
@@ -157,18 +154,18 @@ class Bot(OperationsMixin, MeetingsMixin, CoinsMixin, EducationMixin, MentorRegi
             for button in row:
                 if button["text"] == "🎁 تخفیف‌های من":
                     button["text"] = records_button(session)
+        markup['keyboard'][:0] = photo_rows(session, self.config.admin_id, user_id, admin)
         if not markup["keyboard"]:
             return {"remove_keyboard": True}
         return markup
 
-    def mentor_menu(self, session, user_id=None):
+    def mentor_menu(self, session, user_id=None, include_topics=True):
         restricted = attendance_only(session, user_id)
         row = [{"text": ATTENDANCE_STAFF_BUTTON if restricted else MENTOR_PANEL}]
-        if not restricted and photo_menu(session, user_id, False):
-            row.append({'text': PHOTO})
+        topics = photo_rows(session, self.config.admin_id, user_id, False) if include_topics else []
         if not restricted and enabled(session, "meetings"):
             row.append({"text": MENTOR_MEETING_BUTTON})
-        return {"keyboard": [row, [{"text": REFRESH_BUTTON}, {"text": "لغو"}]], "resize_keyboard": True}
+        return {"keyboard": topics + [row, [{"text": REFRESH_BUTTON}, {"text": "لغو"}]], "resize_keyboard": True}
 
     def refresh_menu(self, session, chat_id, user_id, state, admin, attendance_staff):
         if admin:
@@ -402,8 +399,10 @@ class Bot(OperationsMixin, MeetingsMixin, CoinsMixin, EducationMixin, MentorRegi
             return
         if admin and self.backup_gate(session, chat_id, user_id, state, text=text, document=message.get("document")):
             return
-        if text in (PHOTO, '/photos'):
+        if text in (PHOTO, '/photos', '🗂 موضوعات عکس'):
             return photo_route(self, session, chat_id, user_id, state, admin, 'home')
+        if text.startswith('📸 '):
+            return photo_route(self, session, chat_id, user_id, state, admin, 'label:' + text)
         if state.data.get('mode') == 'px':
             if not (is_refresh(text) or text.startswith('/') or text in TEXT_FEATURES or text in ('لغو','منوی اصلی')):
                 return photo_route(self, session, chat_id, user_id, state, admin, '', message)

@@ -15,7 +15,7 @@ from sqlalchemy import (
     ForeignKey,
     select,
 )
-from .models import Base, Student, Classroom, Setting, utcnow
+from .models import Base, Student, Classroom, Setting, Enrollment, utcnow
 from .education_models import GuardianAccount, GuardianLink, MentorClass
 from .education_access import (
     bound_student,
@@ -99,6 +99,32 @@ def photo_menu(s, u, admin):
             )
         )
     )
+
+
+def topic_label(t):
+    return '📸 ' + t.name.removeprefix('📸 ').strip()
+
+
+def photo_rows(s, owner, u, admin):
+    if not photo_menu(s, u, admin):
+        return []
+    rooms = set()
+    if not admin and enabled(s, 'photos_family'):
+        ids = select(GuardianLink.student_id).where(GuardianLink.guardian_id == u)
+        rooms.update(s.scalars(select(Enrollment.classroom_id).join(Student).where(
+            Student.active.is_(True), (Student.bale_user_id == u) | Student.id.in_(ids))))
+    labels = []
+    for t in s.scalars(select(Topic).order_by(Topic.id.desc())):
+        if admin or (t.family and rooms.intersection(t.rooms)) or any(
+            role_allowed(s, owner, u, None, t, r, 'staff') for r in t.rooms
+        ):
+            label = topic_label(t)
+            if label not in labels:
+                labels.append(label)
+    rows = [[{'text': label}] for label in labels[:4]]
+    if admin or len(labels) > 4:
+        rows.append([{'text': '🗂 موضوعات عکس'}])
+    return rows
 
 
 def children(s, u, c):
@@ -239,10 +265,10 @@ def _route(bot, s, c, u, state, admin, key, msg):
                 "sendMessage",
                 {
                     "chat_id": chat,
-                    "text": "📸 بخش عکس من را بررسی کنید.",
+                    "text": "📸 عکس جدید ثبت شد. برای مشاهده، موضوع را باز کنید.",
                     "reply_markup": {
                         "inline_keyboard": [
-                            [{"text": PHOTO, "callback_data": "px:home"}]
+                            [{"text": "مشاهده موضوع", "callback_data": f"px:topic:{tid}"}]
                         ]
                     },
                 },
@@ -251,7 +277,8 @@ def _route(bot, s, c, u, state, admin, key, msg):
     try:
         check(photo_menu(s, u, admin))
         d = {"op": "home"}
-        if key != "home":
+        direct = key.startswith(('label:', 'topic:'))
+        if key != 'home' and not direct:
             check(
                 prev.get("mode") == "px"
                 and prev.get("admin") == admin
@@ -272,10 +299,12 @@ def _route(bot, s, c, u, state, admin, key, msg):
         text = ((msg or {}).get("text") or "").strip()
         rooms = list(s.scalars(select(Classroom).order_by(Classroom.title)))
         if op == "home":
-            if admin:
+            if admin and not direct:
                 btn("➕ ایجاد موضوع", "create")
             entries = []
             for t in s.scalars(select(Topic).order_by(Topic.id.desc())):
+                if direct and key not in ('label:' + topic_label(t), f'topic:{t.id}'):
+                    continue
                 if admin:
                     entries.append((t.name, "settings", {"tid": t.id}))
                     continue
@@ -298,9 +327,14 @@ def _route(bot, s, c, u, state, admin, key, msg):
                                 dict(tid=t.id, r=room.id, role=role),
                             )
                         )
-            for title, action, params in page(entries, d):
-                btn(title, action, **params)
-            return show("📸 انتخاب موضوع" if entries else "موضوعی برای شما فعال نیست.")
+            if direct and len(entries) == 1:
+                _, op, d = entries[0]
+                d = dict(d, op=op)
+            else:
+                for title, action, params in page(entries, d):
+                    btn(title, action, **params)
+                return show('کلاس یا نقش را انتخاب کنید.' if direct and entries else
+                            '📸 انتخاب موضوع' if entries else 'موضوع فعالی پیدا نشد. منو را تازه کنید.')
         if op == "create":
             check(admin)
             return show("نام موضوع جدید را بفرستید.", {"op": "save"})
@@ -317,6 +351,8 @@ def _route(bot, s, c, u, state, admin, key, msg):
         tid = t.id
         if op in (
             "settings",
+            "permissions",
+            "cleanup",
             "toggle",
             "rooms",
             "rename",
@@ -379,15 +415,27 @@ def _route(bot, s, c, u, state, admin, key, msg):
                 if op == "removed":
                     s.delete(t)
                 return show("از آرشیو ربات حذف شد.")
-            for room in page(
-                [x for x in rooms if x.id in t.rooms],
-                dict(op="settings", tid=tid, page=d.get("page", 0)),
-            ):
-                btn("🏫 " + room.title, "list", role="admin", tid=tid, r=room.id)
-            btn("🏫 تعیین کلاس‌ها", "rooms", tid=tid)
+            if op == 'cleanup':
+                btn('🗑 پاک کردن همه عکس‌ها', 'clear', tid=tid)
+                btn('حذف موضوع و عکس‌ها', 'remove', tid=tid)
+                btn('↩️ بازگشت به موضوع', 'settings', tid=tid)
+                return show(f'{t.name} | پاکسازی همه کلاس‌ها')
+            if op not in ('permissions', 'toggle'):
+                for room in page([x for x in rooms if x.id in t.rooms],
+                                 dict(op='settings', tid=tid, page=d.get('page', 0))):
+                    btn('🏫 ' + room.title, 'list', role='admin', tid=tid, r=room.id)
+                btn('🏫 انتخاب کلاس‌ها', 'rooms', tid=tid)
+                btn('⚙️ دسترسی‌ها و عنوان', 'permissions', tid=tid)
+                btn('🗑 پاکسازی', 'cleanup', tid=tid)
+                hint = 'برای مدیریت عکس‌ها کلاس را باز کنید.' if t.rooms else 'ابتدا کلاس‌ها را انتخاب کنید.'
+                if not enabled(s, 'photos_family'):
+                    hint += '\nنمایش دانش‌آموز و خانواده در امکانات بات خاموش است.'
+                elif not t.family:
+                    hint += '\nبرای انتشار، نمایش دانش‌آموز و خانواده را در دسترسی‌ها فعال کنید.'
+                return show(f'{t.name} • {len(records)} عکس\n{hint}')
             for attr, label in [
                 ("staff", "دسترسی مربی"),
-                ("family", "نمایش به خانواده"),
+                ("family", "نمایش به دانش‌آموز و خانواده"),
                 ("receive", "دریافت از خانواده"),
                 ("closed", "بستن ارسال جدید"),
             ]:
@@ -398,8 +446,7 @@ def _route(bot, s, c, u, state, admin, key, msg):
                     tid=tid,
                 )
             btn("ویرایش عنوان", "rename", tid=tid)
-            btn("🗑 پاک کردن همه عکس‌ها", "clear", tid=tid)
-            btn("حذف موضوع و عکس‌ها", "remove", tid=tid)
+            btn('↩️ بازگشت به موضوع', 'settings', tid=tid)
             return show(
                 f"{t.name} • {len(records)} ارتباط عکس • {sum(p.size for p in records)/MB:.1f} MB منطقی\nمجوزهای کلی امکانات بات هم باید فعال باشند."
             )
@@ -435,7 +482,8 @@ def _route(bot, s, c, u, state, admin, key, msg):
         )
 
         def back():
-            btn("↩️ " + room.title, "list", **ctx)
+            if role != 'family' or len(roster) > 1:
+                btn('↩️ ' + room.title, 'list', **ctx)
 
         if op in ("list", "select", "search", "query"):
             picking = op == "select"
@@ -491,6 +539,8 @@ def _route(bot, s, c, u, state, admin, key, msg):
                     btn("⚙️ تنظیم موضوع", "settings", tid=tid)
                 if query:
                     back()
+            if role == 'family':
+                return show(f'{t.name} | {room.title}\nنام دانش‌آموز را انتخاب کنید.')
             return show(
                 f"{t.name} | {room.title}\n{len(roster)} دانش‌آموز • {len(pics)} عکس • {len(selected)} انتخاب"
             )
@@ -579,13 +629,16 @@ def _route(bot, s, c, u, state, admin, key, msg):
                     "upload",
                     **group,
                 )
-            for p in page(subset, d):
+            if role == 'family' and len(subset) == 1 and subset[0].public and not d.get('gallery'):
+                op = 'view'
+            for p in page(subset, d) if op == 'detail' else []:
                 status = "✅" if p.public else "🔒"
                 src = {"admin": "مدیریت", "staff": "مربی", "family": "خانواده"}[
                     p.source
                 ]
                 btn(
-                    f"🖼 {status} {byid[p.student].full_name} • {src} #{p.id}",
+                    (f'🖼 مشاهده عکس • {src} #{p.id}' if role == 'family' else
+                     f'🖼 {status} {byid[p.student].full_name} • {src} #{p.id}'),
                     "view",
                     **ctx,
                     sel=[p.student],
@@ -618,6 +671,9 @@ def _route(bot, s, c, u, state, admin, key, msg):
                 setting = s.get(Setting, "admin_chat_id")
                 notify(int(setting.value) if setting else owner)
             bot.audit(s, u, "photo_upload", topic=tid, count=count)
+            if admin and count and single:
+                s.flush()
+                btn('🖼 مشاهده و انتشار عکس ثبت‌شده', 'view', **group, pid=pics[-1].id)
             btn("➕ عکس دیگر", "upload", **group)
             return show(
                 f"ثبت خصوصی برای {title}: {count} • تکراری: {len(selected)-count}"
@@ -651,14 +707,14 @@ def _route(bot, s, c, u, state, admin, key, msg):
                         ),
                     },
                 )
-            btn("بازگشت به عکس‌ها", "detail", **group)
+            btn('بازگشت به عکس‌ها', 'detail', **group, gallery=True)
         if admin and subset:
             if op == "export":
                 export_zip(bot.api, c, [byid[i] for i in selected], subset)
                 back()
                 return show("ارسال ZIP تمام شد.")
             labels = {
-                "publish": "📤 انتشار عکس‌های جدید برای خانواده",
+                "publish": "📤 انتشار برای دانش‌آموز و خانواده",
                 "hide": "لغو انتشار خانواده",
                 "share": "نمایش به مربیان مجاز کلاس",
                 "unshare": "لغو نمایش به مربیان",
@@ -745,8 +801,11 @@ def _route(bot, s, c, u, state, admin, key, msg):
                         **({"pid": d["pid"]} if "pid" in d else {}),
                     )
         back()
+        if role == 'family':
+            hint = 'برای دیدن عکس روی آن بزنید.' if op == 'detail' else 'درخواست دریافت عکس ثبت شد.'
+            return show(f'{t.name} | {title}\n' + (hint if subset else 'هنوز عکسی برای شما منتشر نشده است.'))
         return show(
-            f"{t.name} | {title}\n{len(subset)} عکس • ✅ منتشر شده برای خانواده | 🔒 خصوصی"
+            f"{t.name} | {title}\n{len(subset)} عکس • ✅ منتشر شده برای دانش‌آموز و خانواده | 🔒 خصوصی"
         )
     except Invalid:
         bot.set_state(state)
